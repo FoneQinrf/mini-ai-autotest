@@ -1,0 +1,22 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+.swc/
+*.log
+*.tgz
+
+# MCP 运行时产物（截图、报告、覆盖率）
+packages/**/artifacts/
+
+# 本机实验与验证内容：留在本机，不进仓库
+harness/
+verify/
+.screenshots/
+.trae-html-share-packages/
+.pai/
+.trae/  
+
+# 各机器自己的 IDE 配置（含绝对路径）
+.trae/mcp.json
+.DS_Store

@@ -1,0 +1,171 @@
+# wechat-miniprogram-autotest
+
+微信小程序自动化测试的 MCP 服务（Model Context Protocol，stdio）。仅驱动本机的微信开发者工具模拟器，不连真机、不连云测。
+协议层用官方 `miniprogram-automator` + `@modelcontextprotocol/sdk` + zod。Taro、uni-app、原生小程序都适用。
+
+配套 skill：仓库里的 `packages/skills/wechat-miniprogram-autotest`（给 AI 的使用方法与规则）。
+
+## 能做什么
+
+- 导航、点击、输入、switch、trigger、slider 等元素交互，文本 / 元素 / 页面 / storage / mock 断言。
+- `wx.request` 等 `wx` API 的接口 mock。
+- 逐页冒烟巡检（含分包），统计页面 / 元素访问覆盖率。
+- 异常回源码行（产物带 sourcemap 时）。
+- JS 行 / 分支 / 函数精确覆盖率（V8，从启动开始统计；输出 istanbul HTML、lcov、coverage-final.json）。
+- 单文件 HTML + JUnit 报告。
+
+## 前置条件
+
+- Node.js ≥ 18
+- 微信开发者工具，并在「设置 → 安全设置」里开启服务端口。CLI 默认在 `/Applications/wechatwebdevtools.app/Contents/MacOS/cli`，不在默认位置时设环境变量 `WECHAT_DEVTOOLS_CLI`
+- 要 JS 精确覆盖率：开发者工具以调试模式启动，且产物带 sourcemap
+
+```bash
+open -a wechatwebdevtools --args --remote-debugging-port=9222
+```
+
+## 安装与注册
+
+四种方式任选其一，注册到 MCP 客户端（Claude Code、Codex、Cursor、Trae 等）的配置里。
+
+### 1. 单文件产物（推荐日常使用）
+
+esbuild 把全部依赖打进一个产物，实际使用直接跑它，不需要 `node_modules`：
+
+```bash
+cd packages/mcp/wechat-miniprogram-autotest
+pnpm install && npm run build    # 产出 dist/server.js + dist/server.js.map + dist/assets/
+```
+
+```json
+{
+  "mcpServers": {
+    "wechat-miniprogram-autotest": {
+      "command": "node",
+      "args": ["/绝对路径/packages/mcp/wechat-miniprogram-autotest/dist/server.js"]
+    }
+  }
+}
+```
+
+- 产物约 2.9 MB。**`dist/assets/` 必须与 `server.js` 一起拷贝**——是 JS 覆盖率 istanbul HTML 报告的静态资产，运行时按 `server.js` 同目录的 `assets/` 读取。
+- npm 包 / tarball 的 bin 也指向该产物（`prepack` 时自动构建），npx / 全局安装跑的就是同一个文件。
+- 改完代码重新 `npm run build` 即可。
+
+### 2. npm 包 / npx（发包后可用）
+
+```json
+{
+  "mcpServers": {
+    "wechat-miniprogram-autotest": { "command": "npx", "args": ["-y", "wechat-miniprogram-autotest"] }
+  }
+}
+```
+
+已全局安装时把 `command` 换成 `wechat-miniprogram-autotest`。
+
+### 3. tarball
+
+```bash
+npm pack                      # 得到 wechat-miniprogram-autotest-<版本>.tgz
+npm i -g ./wechat-miniprogram-autotest-<版本>.tgz
+```
+
+之后同 npm 方式，`command` 用 `wechat-miniprogram-autotest`。
+
+### 4. 直接跑源码
+
+```bash
+cd packages/mcp/wechat-miniprogram-autotest && pnpm install   # 或 npm install
+node server.js
+```
+
+```json
+{
+  "mcpServers": {
+    "wechat-miniprogram-autotest": {
+      "command": "node",
+      "args": ["/绝对路径/packages/mcp/wechat-miniprogram-autotest/server.js"]
+    }
+  }
+}
+```
+
+注册后重启客户端会话。
+
+## 工具
+
+| 工具 | 作用 |
+|---|---|
+| `wxmp_attach_project` | 连接项目，启动自动化会话。每个流程的第一步 |
+| `wxmp_inspect_page` | 列出当前页可交互元素与可用选择器 |
+| `wxmp_run_steps` | 批量执行测试步骤（核心） |
+| `wxmp_smoke_pages` | 逐页冒烟巡检，统计页面访问覆盖率 |
+| `wxmp_list_exceptions` | 本次会话的异常（带源码行）与 warn / error 日志 |
+| `wxmp_generate_report` | 单文件 HTML + JUnit |
+| `wxmp_reset_session` | 还原 mock、回首页 |
+| `wxmp_capture_screenshot` | 截图；`fullPage:true` 整页长图（纯页面内容，无状态栏/导航栏；页面级滚动，scroll-view 不在内） |
+| `wxmp_close_project` | 关闭项目 |
+
+步骤 DSL 与各工具参数见 [tools.md](../../skills/wechat-miniprogram-autotest/reference/tools.md)。
+
+## 快速开始
+
+```
+wxmp_attach_project {project:"/work/mini-app"}
+wxmp_inspect_page
+wxmp_run_steps {title:"首页计数", steps:[
+  {action:"assertText", selector:"#count", equals:"0"},
+  {action:"tap", selector:"#inc"},
+  {action:"assertText", selector:"#count", equals:"1"}
+]}
+wxmp_list_exceptions
+wxmp_generate_report {title:"冒烟"}
+wxmp_close_project
+```
+
+## 产物
+
+默认写到**被测工程**下的 `test-artifacts/`（attach 时按 `project` 参数确定，目录未被 git 忽略时自动往被测工程
+`.gitignore` 追加一行）。优先级：`WXMP_ARTIFACTS_DIR` > `<被测工程>/test-artifacts/` > 包目录 `artifacts/`
+（被安装进 `node_modules` 时为当前工作目录）。`wxmp_attach_project` 返回里有 `artifactsDir`。
+
+- `reports/wxmp-report-<时间>.html` / `.xml`：HTML 报告与 JUnit
+- `shots/`：截图
+- `coverage/jscoverage-<时间>/`：istanbul HTML、lcov-info、coverage-final.json（仅开启 JS 覆盖率时）
+
+## 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `WECHAT_DEVTOOLS_CLI` | 开发者工具 CLI 路径 |
+| `WXMP_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 `test-artifacts/` 默认值） |
+
+## 已知限制
+
+- 仅支持开发者工具模拟器；macOS 之外的平台未验证。
+- 选择器只支持 `#id`、`.class`、标签名；没有 id/class 的元素无法定位。
+- 断言只看渲染文本，读不到页面实例上的业务状态字段（uni-app 可用 `callFunction` 经 `$vm` 直调）。
+- JS 覆盖率：Taro 的 `src/app.js` 被 entry-cache 编译掉，无法统计；未访问页面的顶层代码在启动时已被求值，行覆盖不是 0%。
+- `callFunction` 与 `mock.function` 会在小程序里执行传入的任意 JS，只对可信代码使用。
+- 客户端取消请求后，按 MCP 协议服务不回包。
+
+## 开发
+
+```bash
+pnpm install
+npm run build                  # 产出 dist/server.js（见「安装与注册」方式 1）
+pnpm start                     # 启动服务（stdio）
+node e2e.js <含 project.config.json 的项目目录> taro            # 41 项端到端检查
+node e2e.js <项目目录> taro --coverage                           # 53 项，多 12 项 JS 覆盖率检查
+pnpm pack                      # 打包
+```
+
+构建用的 esbuild 优先取本包 `node_modules`，没有时自动用兄弟包 `wechat-minigame-autotest/node_modules` 里的
+（本仓库 pnpm 工作区内无需单独安装；独立使用本包时自行 `npm i -D esbuild`）。
+
+e2e 会自己打开 / 关闭开发者工具，需要在能写 `~/Library/Application Support/微信开发者工具/` 的环境里跑。
+
+## License
+
+MIT
