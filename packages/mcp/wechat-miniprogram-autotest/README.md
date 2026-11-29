@@ -28,14 +28,9 @@ open -a wechatwebdevtools --args --remote-debugging-port=9222
 
 四种方式任选其一，注册到 MCP 客户端（Claude Code、Codex、Cursor、Trae 等）的配置里。
 
-### 1. 单文件产物（推荐日常使用）
+### 1. 仓库自带产物（推荐日常使用）
 
-esbuild 把全部依赖打进一个产物，实际使用直接跑它，不需要 `node_modules`：
-
-```bash
-cd packages/mcp/wechat-miniprogram-autotest
-pnpm install && npm run build    # 产出 dist/server.js + dist/server.js.map + dist/assets/
-```
+`dist/` 已提交进仓库：克隆后免安装、免构建，直接配置 `dist/server.js` 即可。esbuild 把全部依赖打进这一个产物，运行时不需要 `node_modules`：
 
 ```json
 {
@@ -48,9 +43,15 @@ pnpm install && npm run build    # 产出 dist/server.js + dist/server.js.map + 
 }
 ```
 
-- 产物约 2.9 MB。**`dist/assets/` 必须与 `server.js` 一起拷贝**——是 JS 覆盖率 istanbul HTML 报告的静态资产，运行时按 `server.js` 同目录的 `assets/` 读取。
+改了代码才需要重新构建（构建后记得提交新的 `dist/`）：
+
+```bash
+cd packages/mcp/wechat-miniprogram-autotest
+pnpm install && npm run build    # 产出 dist/server.js + dist/server.js.map + dist/assets/
+```
+
+- 产物约 2.9 MB。**`dist/assets/` 已随仓库提交，必须与 `server.js` 一起存在**——是 JS 覆盖率 istanbul HTML 报告的静态资产，运行时按 `server.js` 同目录的 `assets/` 读取。
 - npm 包 / tarball 的 bin 也指向该产物（`prepack` 时自动构建），npx / 全局安装跑的就是同一个文件。
-- 改完代码重新 `npm run build` 即可。
 
 ### 2. npm 包 / npx（发包后可用）
 

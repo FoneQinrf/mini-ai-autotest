@@ -104,7 +104,7 @@ GameGlobal.databus.frame > 100                     // 帧循环在推进
 | `MINIGAME_CDP_PORT` | CDP 端口，默认 9222 |
 | `MINIGAME_PROJECT_ROOT` | 工程根目录（sourceMap 缺 sourcesContent 时读取源码） |
 | `MINIGAME_VISION_ENDPOINT` / `MINIGAME_VISION_MODEL` / `MINIGAME_VISION_API_KEY` | 视觉模型 |
-| `MINIGAME_TOOL_TEXT` | 设为 `1` 时带 outputSchema 的工具同时返回文本内容（兼容只读 `content` 的客户端） |
+| `MINIGAME_TOOL_TEXT` | 设为 `0` 时带 outputSchema 的工具只返回 `structuredContent`（不在 `content` 里重复文本，省 token） |
 | `MINIGAME_ALLOW_ABS_PATH` | 设为 `1` 时允许 `save` / `file` 写绝对路径 |
 
 ## 源码行定位

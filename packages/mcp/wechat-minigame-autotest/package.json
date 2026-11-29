@@ -22,9 +22,9 @@
     "prepack": "node build.js",
     "start": "node server.js",
     "pack": "npm pack",
-    "smoke": "MINIGAME_TOOL_TEXT=1 node smoke.js",
-    "smoke:dist": "MINIGAME_TOOL_TEXT=1 MCP_SERVER_FILE=dist/server.js node smoke.js",
-    "smoke2": "MINIGAME_TOOL_TEXT=1 node smoke2.js",
+    "smoke": "node smoke.js",
+    "smoke:dist": "MCP_SERVER_FILE=dist/server.js node smoke.js",
+    "smoke2": "node smoke2.js",
     "ci": "node ci.js"
   },
   "keywords": [

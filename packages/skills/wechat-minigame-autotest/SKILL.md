@@ -88,7 +88,7 @@ wxgame_replay {file:"traces/explore-<时间>.json"}   # 精确复现
 - `wxgame_autoplay` / `wxgame_explore` / `wxgame_ci` 默认 `summaryOnly:true`，明细落盘，路径见 `detailFile`；
   需要全量时传 `summaryOnly:false`。
 - `wxgame_trace` 默认一页 20 条，用 `nextOffset` 翻页；回传均为紧凑 JSON。
-- 带 outputSchema 的工具只返回 `structuredContent`。客户端只读 `content` 时设 `MINIGAME_TOOL_TEXT=1`。
+- 带 outputSchema 的工具默认双份返回（`content` 文本 + `structuredContent`），兼容只读 `content` 的客户端。
 - 视觉判定先跑启发式，只在有可疑区域时内联缩放后的图。
 - 长流程开 `screencast:true` 用录屏关键帧代替多张截图。
 - 写文件只能在产物目录内；确需绝对路径时设 `MINIGAME_ALLOW_ABS_PATH=1`。

@@ -26,14 +26,9 @@ open -a /Applications/wechatwebdevtools.app --args --remote-debugging-port=9222
 
 四种方式任选其一，注册到 MCP 客户端（Claude Code、Codex、Cursor、Trae 等）的配置里。
 
-### 1. 单文件产物（推荐日常使用）
+### 1. 仓库自带产物（推荐日常使用）
 
-esbuild 把全部依赖打进一个零依赖产物，实际使用直接跑它，不需要 `node_modules`：
-
-```bash
-cd packages/mcp/wechat-minigame-autotest
-npm install && npm run build     # 产出 dist/server.js + dist/server.js.map（约 720 KB）
-```
+`dist/` 已提交进仓库：克隆后免安装、免构建，直接配置 `dist/server.js` 即可。esbuild 把全部依赖打进这一个零依赖文件，运行时不需要 `node_modules`：
 
 ```json
 {
@@ -46,9 +41,16 @@ npm install && npm run build     # 产出 dist/server.js + dist/server.js.map（
 }
 ```
 
+改了代码才需要重新构建（构建后记得提交新的 `dist/`）：
+
+```bash
+cd packages/mcp/wechat-minigame-autotest
+npm install && npm run build     # 产出 dist/server.js + dist/server.js.map（约 720 KB）
+```
+
 - `dist/server.js` 自带 shebang，也可直接 `./dist/server.js` 运行；整个 `dist/` 目录复制到别的机器同样可用。
 - npm 包 / tarball 的 bin 也指向该产物（`prepack` 时自动构建），npx / 全局安装跑的就是同一个文件。
-- 改完代码重新 `npm run build` 即可；产物回归入口：`npm run smoke:dist`（等价于源码模式的 `npm run smoke`）。
+- 产物回归入口：`npm run smoke:dist`（等价于源码模式的 `npm run smoke`）。
 
 ### 2. npm 包 / npx（发包后可用）
 
@@ -139,7 +141,7 @@ wxgame_ci {seconds:30, title:"每日回归"}
 | `MINIGAME_CDP_PORT` | CDP 端口，默认 9222 |
 | `MINIGAME_PROJECT_ROOT` | 工程根目录（sourceMap 缺 sourcesContent 时读取源码） |
 | `MINIGAME_VISION_ENDPOINT` / `MINIGAME_VISION_MODEL` / `MINIGAME_VISION_API_KEY` | 视觉模型 |
-| `MINIGAME_TOOL_TEXT=1` | 带 outputSchema 的工具同时返回 `content` 文本（客户端只读 `content` 时用） |
+| `MINIGAME_TOOL_TEXT=0` | 带 outputSchema 的工具只返回 `structuredContent`，不在 `content` 里重复发 JSON 文本（省 token） |
 | `MINIGAME_ALLOW_ABS_PATH=1` | 允许写产物目录以外的绝对路径 |
 
 ## 已知限制

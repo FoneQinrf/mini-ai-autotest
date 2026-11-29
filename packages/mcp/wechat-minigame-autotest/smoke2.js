@@ -56,7 +56,7 @@ function createClient() {
   return { child, request, notify, logs }
 }
 
-// 有 outputSchema 的工具只返回 structuredContent；这里按「文本优先、结构化兜底」读取
+// outputSchema 工具默认双份返回（content 文本 + structuredContent）；按「文本优先、结构化兜底」读取
 function textOf(result) {
   const block = (result.content || []).find((c) => c.type === 'text')
   if (block) return block.text

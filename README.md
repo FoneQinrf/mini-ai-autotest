@@ -52,10 +52,10 @@ MCP 提供工具，skill 教 AI 怎么用。两个一起装，AI 才能按正确
 
 | 方式 | 做法 | 适用 |
 |---|---|---|
-| 单文件产物 | 在包目录 `pnpm install`（小游戏包用 npm 也可）后 `npm run build`，产物 `dist/` | 本仓库的开发者，日常推荐：产物零依赖，复制即用 |
+| 仓库自带产物 | 克隆仓库后直接配置 `dist/server.js`，零依赖、免构建（`dist/` 已提交进仓库） | 用本仓库的使用者，日常推荐 |
 | npm / npx | 不用做任何事，配置里直接用 `npx -y <包名>`（发包后才可用） | 包已发布到 npm |
 | tarball | 在包目录 `npm pack`，然后 `npm i -g ./<包名>-<版本>.tgz` | 未发布，或要用某个固定版本 |
-| 源码 | `cd packages/mcp/<包目录> && pnpm install`（小游戏包用 npm 也可） | 本仓库的开发者，改代码调试 |
+| 源码 | `cd packages/mcp/<包目录> && pnpm install`（小游戏包用 npm 也可） | 本仓库的开发者，改代码调试（改完 `npm run build` 重新产出 `dist/` 并提交） |
 
 ### 第 2 步：写进 MCP 配置
 

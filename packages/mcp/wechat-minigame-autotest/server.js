@@ -2252,10 +2252,11 @@ const ANNOTATIONS = {
   wxgame_inject: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
 }
 
-// 有 outputSchema 的工具只回 structuredContent：同一份 JSON 不再在 content 里重复发一遍。
-// 客户端如果只读 content，可在 MCP 配置里设置环境变量 MINIGAME_TOOL_TEXT=1 恢复双份返回
+// 有 outputSchema 的工具默认双份返回：content 里保留同一份 JSON 文本 + structuredContent。
+// MCP 规范建议 content 继续承载序列化输出以兼容旧客户端；只读 content 的客户端（如 Trae）
+// 才能正常显示结果。要省 token 可设环境变量 MINIGAME_TOOL_TEXT=0 只回 structuredContent。
 function normalizeResult(tool, result) {
-  if (!result || !tool.outputSchema || process.env.MINIGAME_TOOL_TEXT === '1') return result
+  if (!result || !tool.outputSchema) return result
   // handler 只回了 JSON 文本时，转成结构化结果（客户端按 outputSchema 取 structuredContent）
   if (!result.structuredContent && Array.isArray(result.content) && result.content.length === 1 && result.content[0] && result.content[0].type === 'text') {
     let parsed
@@ -2268,6 +2269,7 @@ function normalizeResult(tool, result) {
     result = { ...result, structuredContent: parsed }
   }
   if (!result.structuredContent) return result
+  if (process.env.MINIGAME_TOOL_TEXT !== '0') return result
   const images = (result.content || []).filter((c) => c && c.type !== 'text')
   const out = { content: images, structuredContent: result.structuredContent }
   if (result.isError) out.isError = true
