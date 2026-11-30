@@ -1,9 +1,10 @@
 // 通用小游戏驱动层：把「截图 → 找图 → 点击 → 状态断言」收敛成统一 API
 //
 // 坐标系说明（实测于微信开发者工具模拟器）：
-//   - Page.captureScreenshot 拿到的画面就是游戏坐标系（如 414x736 @ dpr2）
-//   - Input.dispatchTouchEvent 的坐标是页面坐标系，比游戏坐标系多一个固定偏移
-//   - 偏移随模拟器窗口/设备变化，因此 attach 时注入探针并自动校准
+//   - 游戏坐标 = 探针回传的 clientX/clientY（wx.onTouchStart）= 截图 CSS 逻辑坐标（如 390x844）
+//   - Input.dispatchTouchEvent 的坐标是 gamePage 页面坐标；与游戏坐标之间是仿射关系
+//     page = m·game + t（部分布局 m≈0.94 且 t≈(857,89)，canvas rect 的原点会骗人）
+//   - 因此所有触摸派发统一走 gameToPage()（仿射映射），校准见 calibrate/_healMapping
 const fs = require('fs')
 const path = require('path')
 const { CdpClient, sleep } = require('./cdp')
@@ -12,6 +13,18 @@ const { findTemplate, aHash, resizePng } = require('./matcher')
 // 自动校准失败时的兜底偏移（iPhone 6/7/8 Plus 模拟器实测值）
 const FALLBACK_OFFSET = { x: 26, y: 152 }
 const FALLBACK_DPR = 2
+
+// 逐轴拟合仿射 page = m·client + t（两个 (page, client) 采样）；
+// 两轴的 client 差异都太小时无法拟合，返回 null
+function fitAffine(s1, s2) {
+  const dcx = s2.client.x - s1.client.x
+  const dcy = s2.client.y - s1.client.y
+  if (Math.abs(dcx) < 4 || Math.abs(dcy) < 4) return null
+  const mx = (s2.page.x - s1.page.x) / dcx
+  const my = (s2.page.y - s1.page.y) / dcy
+  if (!isFinite(mx) || !isFinite(my)) return null
+  return { mx, my, tx: s1.page.x - mx * s1.client.x, ty: s1.page.y - my * s1.client.y }
+}
 
 // 产物目录名：产物默认写到被测工程下的 .wx-autotest/（隐藏目录，git 忽略一行即可；
 // 同时也是导出的测试脚本 / 录制回放文件 / 节点树等全部测试产物的统一落脚点）
@@ -175,6 +188,14 @@ class GameDriver {
     this.client = null
     this._layout = null
     this._offset = null
+    this._transform = null // {mx,my,tx,ty}: page = m·game + t（仿射映射，校准时测得）
+  }
+
+  // 游戏坐标 → 页面坐标（仿射）。校准完成前等同恒等映射
+  gameToPage(gx, gy) {
+    const t = this._transform
+    if (!t) return { x: gx, y: gy }
+    return { x: t.mx * gx + t.tx, y: t.my * gy + t.ty }
   }
 
   // attach 后调用：优先级 explicitArtifactsDir > MINIGAME_ARTIFACTS_DIR > <被测工程>/.wx-autotest/ > 构造时默认
@@ -235,6 +256,7 @@ class GameDriver {
     }
     this._layout = null
     this._offset = null
+    this._transform = null
     this._calibration = null
   }
 
@@ -264,91 +286,173 @@ class GameDriver {
     return parseMaybeJSON(raw) || { installed: false, frames: null, fps: null }
   }
 
-  // ---------- 触控偏移校准 ----------
-  // 优先用 canvas 的页面矩形推导偏移（页面坐标 = 游戏坐标 + rect 原点），不产生任何触摸，
-  // 避免在未知游戏首屏误点「开始/广告/购买」；拿不到矩形时才退回探针点击法。
-  async calibrate({ x, y, mode = 'auto', point = null, settleMs = 200, maxAttempts = 3 } = {}) {
-    // 重新校准前清空旧偏移，避免视口变化后沿用失效坐标
+  // ---------- 触控映射校准（仿射：page = m·game + t） ----------
+  // 实测（开发者工具 2.02.2608080）：部分 gamePage 布局下 canvas 的 getBoundingClientRect
+  // 会给出错误原点（报 (0,0)，真实画布在页面 ~(857,89) 处），且页面相对游戏坐标存在 ~0.94
+  // 的缩放——纯「偏移」模型在这些场景下所有点击都会偏出画布（曾实测传 (350,72) 游戏收到
+  // (-507,-17)）。探针回传的 clientX/clientY 即游戏坐标，是唯一可信的地面真值。策略：
+  //   1) attach 时用 rect 做零触摸先验，标记 rect-unverified
+  //   2) 第一次真实触摸时自动校验：探针回传与目标一致 → verified；
+  //      偏差超容差 → 补一个采样点逐轴拟合仿射，并按新映射重派发本次触摸（自动纠错）
+  //   3) rect 不可用（origin=false）时 attach 即双点探针拟合
+  //   4) 探针完全无回传 → 兜底偏移（旧行为），结果里标注未校准
+  async calibrate({ x, y, mode = 'auto', point = null, settleMs = 200 } = {}) {
+    // 重新校准前清空旧映射，避免视口变化后沿用失效坐标
     this._offset = null
+    this._transform = null
     let raw = null
     try {
       raw = JSON.parse(await this.eval(LAYOUT_EXPR))
     } catch (e) {
       raw = null
     }
+    const gw = (raw && raw.gameW) || 414
+    const gh = (raw && raw.gameH) || 736
 
-    // 1) 矩形推导（默认路径）：要求矩形带有效原点；引擎 shim 缺 x/y（origin=false）时走探针
-    if (raw && raw.rect && raw.rect.origin !== false && mode !== 'tap' && x === undefined && y === undefined) {
-      this._offset = { x: raw.rect.x, y: raw.rect.y }
-      this._calibration = {
-        source: 'rect',
-        calibrated: true,
-        offset: { ...this._offset },
-        rect: raw.rect,
-        attempts: 0,
-        note: '由 canvas 页面矩形推导，未产生触摸'
-      }
+    const setMap = (mx, my, tx, ty, meta) => {
+      this._transform = { mx, my, tx, ty }
+      this._offset = { x: tx, y: ty }
       this._layout = null
+      this._calibration = { calibrated: true, scale: { x: mx, y: my }, offset: { x: tx, y: ty }, ...meta }
       return this._calibration
     }
 
-    // 2) 探针点击法：多个候选点重试，优先画布上部/中部等低风险区域
-    const L = await this.layout({ refresh: true })
-    const rect = raw && raw.rect ? raw.rect : null
-    const ox = rect ? rect.x : 0
-    const oy = rect ? rect.y : 0
-    const candidates = []
+    // 显式点按校准（calibratePoint / x,y）：单样本，偏移模型（m=1）
     if (x !== undefined && y !== undefined) {
-      candidates.push({ pageX: x, pageY: y })
-    } else if (point && typeof point.x === 'number' && typeof point.y === 'number') {
-      candidates.push({ pageX: point.x + ox, pageY: point.y + oy })
-    } else {
-      const gx = Math.round(L.gameW / 2)
-      candidates.push(
-        { pageX: ox + gx, pageY: oy + Math.round(L.gameH * 0.12) },
-        { pageX: ox + gx, pageY: oy + Math.round(L.gameH * 0.5) },
-        { pageX: ox + gx, pageY: oy + Math.round(L.gameH * 0.85) }
-      )
+      const s = await this._probeTap(x, y, settleMs)
+      if (s) return setMap(1, 1, x - s.client.x, y - s.client.y, { source: 'tap', samples: [s] })
+      return this._fallbackCalibration('指定点未获得探针回传')
+    }
+    if (point && isFinite(point.x) && isFinite(point.y)) {
+      const s = await this._probeTap(point.x, point.y, settleMs)
+      if (s) return setMap(1, 1, point.x - s.client.x, point.y - s.client.y, { source: 'tap', samples: [s] })
+      return this._fallbackCalibration('指定点未获得探针回传')
     }
 
-    let attempts = 0
-    for (const p of candidates.slice(0, Math.max(1, maxAttempts))) {
-      attempts += 1
-      const before = await this.state().catch(() => null)
-      const baseCount = before && before.probe ? before.probe.count : 0
-      await this.cdp.tap(p.pageX, p.pageY)
-      await sleep(settleMs)
-      const after = await this.state().catch(() => null)
-      const probe = after && after.probe
-      if (!probe || !probe.lastTouch || probe.count <= baseCount) continue
-      this._offset = { x: p.pageX - probe.lastTouch.x, y: p.pageY - probe.lastTouch.y }
-      this._calibration = {
-        source: 'tap',
-        calibrated: true,
-        offset: { ...this._offset },
-        attempts,
-        measuredTouch: probe.lastTouch,
-        tappedAt: { x: p.pageX, y: p.pageY }
+    // rect 先验（默认）：零触摸；首次真实触摸时再校验（见 _healMapping）
+    if (raw && raw.rect && raw.rect.origin !== false && mode !== 'tap') {
+      return setMap(1, 1, raw.rect.x, raw.rect.y, {
+        source: 'rect-unverified',
+        rect: raw.rect,
+        note: '由 canvas 页面矩形推导（未验证）；第一次触摸时会用探针回传自动校验，偏差超容差将自动拟合仿射映射并重派发'
+      })
+    }
+
+    // rect 原点不可用：attach 即双点探针拟合仿射
+    const s1 = await this._probeTap(gw * 0.35, gh * 0.35, settleMs)
+    if (s1) {
+      const s2 = await this._probeTap(gw * 0.65, gh * 0.65, settleMs)
+      const fit = s2 ? fitAffine(s1, s2) : null
+      if (fit) {
+        return setMap(fit.mx, fit.my, fit.tx, fit.ty, {
+          source: 'probe-affine',
+          samples: [s1, s2],
+          note: 'rect 原点不可用，双点探针拟合仿射映射'
+        })
       }
-      this._layout = null
-      return this._calibration
+      return setMap(1, 1, s1.page.x - s1.client.x, s1.page.y - s1.client.y, {
+        source: 'tap',
+        samples: [s1],
+        note: '仿射拟合失败（两样本差异过小），退化为偏移模型'
+      })
     }
+    return this._fallbackCalibration('探针无回传')
+  }
 
-    // 3) 兜底：记录失败原因，布局仍使用内置兜底偏移
+  _fallbackCalibration(note) {
+    this._transform = { mx: 1, my: 1, tx: FALLBACK_OFFSET.x, ty: FALLBACK_OFFSET.y }
+    this._offset = { ...FALLBACK_OFFSET }
     this._calibration = {
       source: 'fallback',
       calibrated: false,
-      offset: null,
-      attempts,
-      note: '触摸探针未回传坐标，暂用兜底偏移；可显式 wxgame_attach {calibratePoint:{x,y}} 重试'
+      scale: { x: 1, y: 1 },
+      offset: { ...FALLBACK_OFFSET },
+      note: note + '，暂用兜底偏移；可显式 wxgame_attach {calibratePoint:{x,y}} 重试'
     }
+    this._layout = null
     return this._calibration
   }
 
-  // 首次动作前自动确保已校准；矩形推导不会产生触摸，因此可安全地隐式调用
+  // 首次动作前自动确保已校准；rect 先验不产生触摸，可安全地隐式调用
   async ensureCalibrated(opts = {}) {
     if (this._calibration && !opts.force) return this._calibration
     return this.calibrate(opts)
+  }
+
+  // ---------- 探针采样与自动纠错 ----------
+  // 派发一次点按并等待探针回传：返回 {page, client} 采样；无回传返回 null
+  async _probeTap(pageX, pageY, settleMs = 200, opts) {
+    const before = await this.state().catch(() => null)
+    const baseCount = (before && before.probe && before.probe.count) || 0
+    await this.cdp.tap(pageX, pageY, opts)
+    await sleep(settleMs)
+    const after = await this.state().catch(() => null)
+    const probe = after && after.probe
+    if (!probe || !probe.lastTouch || (probe.count || 0) <= baseCount) return null
+    return { page: { x: pageX, y: pageY }, client: { x: probe.lastTouch.x, y: probe.lastTouch.y } }
+  }
+
+  // 用一次派发结果校验/纠错映射。s1 为该次派发的采样（可为 null），gx/gy 为期望游戏坐标。
+  // 返回：'ok'（本次已正确）| 'refit'（已拟合仿射，需重派发）| 'offset'（退化为偏移，需重派发）
+  //      | false（探针无回传，不再重试）
+  async _healMapping(s1, gx, gy, settleMs = 200) {
+    if (!s1) {
+      if (this._calibration) this._calibration.source = 'rect-noecho'
+      return false
+    }
+    const L = await this.layout()
+    const tol = Math.max(6, Math.max(L.gameW, L.gameH) * 0.02)
+    const dx = s1.client.x - gx
+    const dy = s1.client.y - gy
+    if (Math.abs(dx) <= tol && Math.abs(dy) <= tol) {
+      this._calibration.source = 'rect-verified'
+      this._calibration.verified = true
+      this._calibration.error = { x: Math.round(dx * 10) / 10, y: Math.round(dy * 10) / 10 }
+      return 'ok'
+    }
+    // rect 先验与实际不符：补第二采样点（与第一点在两轴都拉开差异）后拟合
+    const p2 = {
+      x: s1.page.x >= 260 ? s1.page.x - 200 : s1.page.x + 200,
+      y: s1.page.y >= 260 ? s1.page.y - 200 : s1.page.y + 200
+    }
+    const s2 = await this._probeTap(Math.max(20, p2.x), Math.max(20, p2.y), settleMs)
+    const fit = s2 ? fitAffine(s1, s2) : null
+    if (fit) {
+      this._transform = { ...fit }
+      this._offset = { x: fit.tx, y: fit.ty }
+      this._layout = null
+      this._calibration = {
+        calibrated: true,
+        source: 'probe-affine',
+        scale: { x: Math.round(fit.mx * 1000) / 1000, y: Math.round(fit.my * 1000) / 1000 },
+        offset: { x: Math.round(fit.tx), y: Math.round(fit.ty) },
+        samples: [s1, s2],
+        note: 'rect 先验与实际不符，已按探针采样拟合仿射映射（page = m·game + t）'
+      }
+      return 'refit'
+    }
+    // 拟合失败：退化为按本次采样的偏移模型
+    this._transform = { mx: 1, my: 1, tx: s1.page.x - s1.client.x, ty: s1.page.y - s1.client.y }
+    this._offset = { x: this._transform.tx, y: this._transform.ty }
+    this._layout = null
+    this._calibration = {
+      calibrated: true,
+      source: 'tap',
+      offset: { ...this._offset },
+      samples: [s1],
+      note: '仿射拟合失败，按探针采样退化为偏移模型'
+    }
+    return 'offset'
+  }
+
+  // drag/longPress 首次派发前的映射纠错（用画布中心做一次探测，不重派发探测点）
+  async ensureTapMapping() {
+    if (!this._calibration) await this.ensureCalibrated()
+    if (!this._calibration || this._calibration.source !== 'rect-unverified') return
+    const L = await this.layout()
+    const p = this.gameToPage(L.gameW / 2, L.gameH / 2)
+    const s1 = await this._probeTap(p.x, p.y)
+    await this._healMapping(s1, L.gameW / 2, L.gameH / 2)
   }
 
   // ---------- 布局 ----------
@@ -363,12 +467,16 @@ class GameDriver {
     // 偏移可能是「rect 无原点」路径留下的 {x:undefined}：非有限值一律回退兜底，避免 NaN 坐标
     let offset = this._offset || FALLBACK_OFFSET
     if (!isFinite(offset.x) || !isFinite(offset.y)) offset = FALLBACK_OFFSET
+    const t = this._transform || { mx: 1, my: 1, tx: offset.x, ty: offset.y }
     this._layout = {
       gameW: (raw && raw.gameW) || 414,
       gameH: (raw && raw.gameH) || 736,
       dpr: (raw && raw.dpr) || FALLBACK_DPR,
-      offsetX: offset.x,
-      offsetY: offset.y,
+      // offsetX/Y 是仿射的平移分量；有缩放时（scaleX/Y ≠ 1）不能直接「加」使用，统一走 gameToPage
+      offsetX: t.tx,
+      offsetY: t.ty,
+      scaleX: Math.round(t.mx * 1000) / 1000,
+      scaleY: Math.round(t.my * 1000) / 1000,
       canvasRect: raw && raw.rect
     }
     return this._layout
@@ -396,27 +504,37 @@ class GameDriver {
     await this.cdp.drag(from, to, opts)
   }
 
-  // 游戏坐标点击/拖拽/长按（首次动作前自动确保已校准，再叠加触控偏移）
+  // 游戏坐标点击/拖拽/长按：经仿射映射转页面坐标派发。
+  // rect 先验未验证时，第一次 tap 顺带校验：探针回传与目标不符会自动拟合仿射并重派发本次点击
   async tapGame(gx, gy, opts) {
     await this.ensureCalibrated()
-    const L = await this.layout()
-    await this.tap(gx + L.offsetX, gy + L.offsetY, opts)
+    const p = this.gameToPage(gx, gy)
+    if (!this._calibration || this._calibration.source !== 'rect-unverified') {
+      await this.tap(p.x, p.y, opts)
+      return
+    }
+    const s1 = await this._probeTap(p.x, p.y, 200, opts)
+    const healed = await this._healMapping(s1, gx, gy)
+    if (healed === 'refit' || healed === 'offset') {
+      const p2 = this.gameToPage(gx, gy)
+      await this.tap(p2.x, p2.y, opts)
+    }
+    // 'ok'：本次点按已正确；false（探针无回传）：已按先验派发，不再重试
   }
 
   async dragGame(from, to, opts) {
     await this.ensureCalibrated()
-    const L = await this.layout()
-    await this.drag(
-      { x: from.x + L.offsetX, y: from.y + L.offsetY },
-      { x: to.x + L.offsetX, y: to.y + L.offsetY },
-      opts
-    )
+    if (this._calibration && this._calibration.source === 'rect-unverified') await this.ensureTapMapping()
+    const f = this.gameToPage(from.x, from.y)
+    const t = this.gameToPage(to.x, to.y)
+    await this.drag(f, t, opts)
   }
 
   async longPressGame(gx, gy, opts = {}) {
     await this.ensureCalibrated()
-    const L = await this.layout()
-    await this.cdp.longPress(gx + L.offsetX, gy + L.offsetY, opts)
+    if (this._calibration && this._calibration.source === 'rect-unverified') await this.ensureTapMapping()
+    const p = this.gameToPage(gx, gy)
+    await this.cdp.longPress(p.x, p.y, opts)
   }
 
   // ---------- 状态 ----------

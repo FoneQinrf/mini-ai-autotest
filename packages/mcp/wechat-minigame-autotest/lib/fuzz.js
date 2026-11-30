@@ -119,10 +119,12 @@ async function runFuzz(driver, opts = {}) {
           await driver.tapGame(point.x, point.y)
         } else if (type === 'multiTouch') {
           const p2 = center()
+          const a = driver.gameToPage(point.x, point.y)
+          const b = driver.gameToPage(p2.x, p2.y)
           await driver.cdp.touch(
             [
-              { x: point.x + L.offsetX, y: point.y + L.offsetY, id: 1 },
-              { x: p2.x + L.offsetX, y: p2.y + L.offsetY, id: 2 }
+              { x: a.x, y: a.y, id: 1 },
+              { x: b.x, y: b.y, id: 2 }
             ],
             { holdMs: 60 }
           )
@@ -136,7 +138,8 @@ async function runFuzz(driver, opts = {}) {
           detail = { times }
         } else if (type === 'longPress') {
           const holdMs = 500 + Math.floor(rng() * 900)
-          await driver.cdp.longPress(point.x + L.offsetX, point.y + L.offsetY, { holdMs })
+          const lp = driver.gameToPage(point.x, point.y)
+          await driver.cdp.longPress(lp.x, lp.y, { holdMs })
           detail = { holdMs }
         } else if (type === 'edgeTap') {
           const corners = [

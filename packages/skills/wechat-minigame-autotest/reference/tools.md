@@ -6,7 +6,7 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `attach` | 附着模拟器、注入触摸 / 渲染探针，由画布矩形推导触控偏移（默认不产生触摸）。自动解析被测工程，产物默认写到 `<被测工程>/.wx-autotest/`；可用 `projectRoot` 指定工程、`artifactsDir` 指定产物目录 |
+| `attach` | 附着模拟器、注入触摸 / 渲染探针。触控映射自动校准：rect 先验（零触摸）+ 首次触摸探针校验，偏差超容差自动拟合仿射（page = m·game + t）并重派发，坐标错误自愈。自动解析被测工程，产物默认写到 `<被测工程>/.wx-autotest/`；可用 `projectRoot` 指定工程、`artifactsDir` 指定产物目录 |
 | `layout` | 画布尺寸、dpr、触控偏移 |
 | `node_tree` | 引擎节点树（官方 engineTest 或运行时注入适配器）；完整树落盘 nodes/，内联裁剪到 depth（默认 3） |
 | `node_find` | 按 `name`（包含或 /正则/i）、`type`、`class`、`visible`、`responsible` 过滤节点，返回带 centerX/centerY 的匹配 |

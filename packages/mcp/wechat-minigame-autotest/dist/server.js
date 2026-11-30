@@ -6493,6 +6493,15 @@ var require_driver = __commonJS({
     var { findTemplate, aHash, resizePng } = require_matcher();
     var FALLBACK_OFFSET = { x: 26, y: 152 };
     var FALLBACK_DPR = 2;
+    function fitAffine(s1, s2) {
+      const dcx = s2.client.x - s1.client.x;
+      const dcy = s2.client.y - s1.client.y;
+      if (Math.abs(dcx) < 4 || Math.abs(dcy) < 4) return null;
+      const mx = (s2.page.x - s1.page.x) / dcx;
+      const my = (s2.page.y - s1.page.y) / dcy;
+      if (!isFinite(mx) || !isFinite(my)) return null;
+      return { mx, my, tx: s1.page.x - mx * s1.client.x, ty: s1.page.y - my * s1.client.y };
+    }
     var ARTIFACTS_SUBDIR = ".wx-autotest";
     function ensureGitIgnore(projectRoot) {
       try {
@@ -6632,6 +6641,13 @@ var require_driver = __commonJS({
         this.client = null;
         this._layout = null;
         this._offset = null;
+        this._transform = null;
+      }
+      // 游戏坐标 → 页面坐标（仿射）。校准完成前等同恒等映射
+      gameToPage(gx, gy) {
+        const t = this._transform;
+        if (!t) return { x: gx, y: gy };
+        return { x: t.mx * gx + t.tx, y: t.my * gy + t.ty };
       }
       // attach 后调用：优先级 explicitArtifactsDir > MINIGAME_ARTIFACTS_DIR > <被测工程>/.wx-autotest/ > 构造时默认
       // 工程根目录来源：attach 参数 > 开发者工具工程窗口解析 > MINIGAME_PROJECT_ROOT 环境变量
@@ -6688,6 +6704,7 @@ var require_driver = __commonJS({
         }
         this._layout = null;
         this._offset = null;
+        this._transform = null;
         this._calibration = null;
       }
       async eval(expression) {
@@ -6712,82 +6729,158 @@ var require_driver = __commonJS({
         }
         return parseMaybeJSON(raw) || { installed: false, frames: null, fps: null };
       }
-      // ---------- 触控偏移校准 ----------
-      // 优先用 canvas 的页面矩形推导偏移（页面坐标 = 游戏坐标 + rect 原点），不产生任何触摸，
-      // 避免在未知游戏首屏误点「开始/广告/购买」；拿不到矩形时才退回探针点击法。
-      async calibrate({ x, y, mode = "auto", point = null, settleMs = 200, maxAttempts = 3 } = {}) {
+      // ---------- 触控映射校准（仿射：page = m·game + t） ----------
+      // 实测（开发者工具 2.02.2608080）：部分 gamePage 布局下 canvas 的 getBoundingClientRect
+      // 会给出错误原点（报 (0,0)，真实画布在页面 ~(857,89) 处），且页面相对游戏坐标存在 ~0.94
+      // 的缩放——纯「偏移」模型在这些场景下所有点击都会偏出画布（曾实测传 (350,72) 游戏收到
+      // (-507,-17)）。探针回传的 clientX/clientY 即游戏坐标，是唯一可信的地面真值。策略：
+      //   1) attach 时用 rect 做零触摸先验，标记 rect-unverified
+      //   2) 第一次真实触摸时自动校验：探针回传与目标一致 → verified；
+      //      偏差超容差 → 补一个采样点逐轴拟合仿射，并按新映射重派发本次触摸（自动纠错）
+      //   3) rect 不可用（origin=false）时 attach 即双点探针拟合
+      //   4) 探针完全无回传 → 兜底偏移（旧行为），结果里标注未校准
+      async calibrate({ x, y, mode = "auto", point = null, settleMs = 200 } = {}) {
         this._offset = null;
+        this._transform = null;
         let raw = null;
         try {
           raw = JSON.parse(await this.eval(LAYOUT_EXPR));
         } catch (e) {
           raw = null;
         }
-        if (raw && raw.rect && raw.rect.origin !== false && mode !== "tap" && x === void 0 && y === void 0) {
-          this._offset = { x: raw.rect.x, y: raw.rect.y };
-          this._calibration = {
-            source: "rect",
-            calibrated: true,
-            offset: { ...this._offset },
-            rect: raw.rect,
-            attempts: 0,
-            note: "\u7531 canvas \u9875\u9762\u77E9\u5F62\u63A8\u5BFC\uFF0C\u672A\u4EA7\u751F\u89E6\u6478"
-          };
+        const gw = raw && raw.gameW || 414;
+        const gh = raw && raw.gameH || 736;
+        const setMap = (mx, my, tx, ty, meta) => {
+          this._transform = { mx, my, tx, ty };
+          this._offset = { x: tx, y: ty };
           this._layout = null;
+          this._calibration = { calibrated: true, scale: { x: mx, y: my }, offset: { x: tx, y: ty }, ...meta };
           return this._calibration;
-        }
-        const L = await this.layout({ refresh: true });
-        const rect = raw && raw.rect ? raw.rect : null;
-        const ox = rect ? rect.x : 0;
-        const oy = rect ? rect.y : 0;
-        const candidates = [];
+        };
         if (x !== void 0 && y !== void 0) {
-          candidates.push({ pageX: x, pageY: y });
-        } else if (point && typeof point.x === "number" && typeof point.y === "number") {
-          candidates.push({ pageX: point.x + ox, pageY: point.y + oy });
-        } else {
-          const gx = Math.round(L.gameW / 2);
-          candidates.push(
-            { pageX: ox + gx, pageY: oy + Math.round(L.gameH * 0.12) },
-            { pageX: ox + gx, pageY: oy + Math.round(L.gameH * 0.5) },
-            { pageX: ox + gx, pageY: oy + Math.round(L.gameH * 0.85) }
-          );
+          const s = await this._probeTap(x, y, settleMs);
+          if (s) return setMap(1, 1, x - s.client.x, y - s.client.y, { source: "tap", samples: [s] });
+          return this._fallbackCalibration("\u6307\u5B9A\u70B9\u672A\u83B7\u5F97\u63A2\u9488\u56DE\u4F20");
         }
-        let attempts = 0;
-        for (const p of candidates.slice(0, Math.max(1, maxAttempts))) {
-          attempts += 1;
-          const before = await this.state().catch(() => null);
-          const baseCount = before && before.probe ? before.probe.count : 0;
-          await this.cdp.tap(p.pageX, p.pageY);
-          await sleep(settleMs);
-          const after = await this.state().catch(() => null);
-          const probe = after && after.probe;
-          if (!probe || !probe.lastTouch || probe.count <= baseCount) continue;
-          this._offset = { x: p.pageX - probe.lastTouch.x, y: p.pageY - probe.lastTouch.y };
-          this._calibration = {
+        if (point && isFinite(point.x) && isFinite(point.y)) {
+          const s = await this._probeTap(point.x, point.y, settleMs);
+          if (s) return setMap(1, 1, point.x - s.client.x, point.y - s.client.y, { source: "tap", samples: [s] });
+          return this._fallbackCalibration("\u6307\u5B9A\u70B9\u672A\u83B7\u5F97\u63A2\u9488\u56DE\u4F20");
+        }
+        if (raw && raw.rect && raw.rect.origin !== false && mode !== "tap") {
+          return setMap(1, 1, raw.rect.x, raw.rect.y, {
+            source: "rect-unverified",
+            rect: raw.rect,
+            note: "\u7531 canvas \u9875\u9762\u77E9\u5F62\u63A8\u5BFC\uFF08\u672A\u9A8C\u8BC1\uFF09\uFF1B\u7B2C\u4E00\u6B21\u89E6\u6478\u65F6\u4F1A\u7528\u63A2\u9488\u56DE\u4F20\u81EA\u52A8\u6821\u9A8C\uFF0C\u504F\u5DEE\u8D85\u5BB9\u5DEE\u5C06\u81EA\u52A8\u62DF\u5408\u4EFF\u5C04\u6620\u5C04\u5E76\u91CD\u6D3E\u53D1"
+          });
+        }
+        const s1 = await this._probeTap(gw * 0.35, gh * 0.35, settleMs);
+        if (s1) {
+          const s2 = await this._probeTap(gw * 0.65, gh * 0.65, settleMs);
+          const fit = s2 ? fitAffine(s1, s2) : null;
+          if (fit) {
+            return setMap(fit.mx, fit.my, fit.tx, fit.ty, {
+              source: "probe-affine",
+              samples: [s1, s2],
+              note: "rect \u539F\u70B9\u4E0D\u53EF\u7528\uFF0C\u53CC\u70B9\u63A2\u9488\u62DF\u5408\u4EFF\u5C04\u6620\u5C04"
+            });
+          }
+          return setMap(1, 1, s1.page.x - s1.client.x, s1.page.y - s1.client.y, {
             source: "tap",
-            calibrated: true,
-            offset: { ...this._offset },
-            attempts,
-            measuredTouch: probe.lastTouch,
-            tappedAt: { x: p.pageX, y: p.pageY }
-          };
-          this._layout = null;
-          return this._calibration;
+            samples: [s1],
+            note: "\u4EFF\u5C04\u62DF\u5408\u5931\u8D25\uFF08\u4E24\u6837\u672C\u5DEE\u5F02\u8FC7\u5C0F\uFF09\uFF0C\u9000\u5316\u4E3A\u504F\u79FB\u6A21\u578B"
+          });
         }
+        return this._fallbackCalibration("\u63A2\u9488\u65E0\u56DE\u4F20");
+      }
+      _fallbackCalibration(note) {
+        this._transform = { mx: 1, my: 1, tx: FALLBACK_OFFSET.x, ty: FALLBACK_OFFSET.y };
+        this._offset = { ...FALLBACK_OFFSET };
         this._calibration = {
           source: "fallback",
           calibrated: false,
-          offset: null,
-          attempts,
-          note: "\u89E6\u6478\u63A2\u9488\u672A\u56DE\u4F20\u5750\u6807\uFF0C\u6682\u7528\u515C\u5E95\u504F\u79FB\uFF1B\u53EF\u663E\u5F0F wxgame_attach {calibratePoint:{x,y}} \u91CD\u8BD5"
+          scale: { x: 1, y: 1 },
+          offset: { ...FALLBACK_OFFSET },
+          note: note + "\uFF0C\u6682\u7528\u515C\u5E95\u504F\u79FB\uFF1B\u53EF\u663E\u5F0F wxgame_attach {calibratePoint:{x,y}} \u91CD\u8BD5"
         };
+        this._layout = null;
         return this._calibration;
       }
-      // 首次动作前自动确保已校准；矩形推导不会产生触摸，因此可安全地隐式调用
+      // 首次动作前自动确保已校准；rect 先验不产生触摸，可安全地隐式调用
       async ensureCalibrated(opts = {}) {
         if (this._calibration && !opts.force) return this._calibration;
         return this.calibrate(opts);
+      }
+      // ---------- 探针采样与自动纠错 ----------
+      // 派发一次点按并等待探针回传：返回 {page, client} 采样；无回传返回 null
+      async _probeTap(pageX, pageY, settleMs = 200, opts) {
+        const before = await this.state().catch(() => null);
+        const baseCount = before && before.probe && before.probe.count || 0;
+        await this.cdp.tap(pageX, pageY, opts);
+        await sleep(settleMs);
+        const after = await this.state().catch(() => null);
+        const probe = after && after.probe;
+        if (!probe || !probe.lastTouch || (probe.count || 0) <= baseCount) return null;
+        return { page: { x: pageX, y: pageY }, client: { x: probe.lastTouch.x, y: probe.lastTouch.y } };
+      }
+      // 用一次派发结果校验/纠错映射。s1 为该次派发的采样（可为 null），gx/gy 为期望游戏坐标。
+      // 返回：'ok'（本次已正确）| 'refit'（已拟合仿射，需重派发）| 'offset'（退化为偏移，需重派发）
+      //      | false（探针无回传，不再重试）
+      async _healMapping(s1, gx, gy, settleMs = 200) {
+        if (!s1) {
+          if (this._calibration) this._calibration.source = "rect-noecho";
+          return false;
+        }
+        const L = await this.layout();
+        const tol = Math.max(6, Math.max(L.gameW, L.gameH) * 0.02);
+        const dx = s1.client.x - gx;
+        const dy = s1.client.y - gy;
+        if (Math.abs(dx) <= tol && Math.abs(dy) <= tol) {
+          this._calibration.source = "rect-verified";
+          this._calibration.verified = true;
+          this._calibration.error = { x: Math.round(dx * 10) / 10, y: Math.round(dy * 10) / 10 };
+          return "ok";
+        }
+        const p2 = {
+          x: s1.page.x >= 260 ? s1.page.x - 200 : s1.page.x + 200,
+          y: s1.page.y >= 260 ? s1.page.y - 200 : s1.page.y + 200
+        };
+        const s2 = await this._probeTap(Math.max(20, p2.x), Math.max(20, p2.y), settleMs);
+        const fit = s2 ? fitAffine(s1, s2) : null;
+        if (fit) {
+          this._transform = { ...fit };
+          this._offset = { x: fit.tx, y: fit.ty };
+          this._layout = null;
+          this._calibration = {
+            calibrated: true,
+            source: "probe-affine",
+            scale: { x: Math.round(fit.mx * 1e3) / 1e3, y: Math.round(fit.my * 1e3) / 1e3 },
+            offset: { x: Math.round(fit.tx), y: Math.round(fit.ty) },
+            samples: [s1, s2],
+            note: "rect \u5148\u9A8C\u4E0E\u5B9E\u9645\u4E0D\u7B26\uFF0C\u5DF2\u6309\u63A2\u9488\u91C7\u6837\u62DF\u5408\u4EFF\u5C04\u6620\u5C04\uFF08page = m\xB7game + t\uFF09"
+          };
+          return "refit";
+        }
+        this._transform = { mx: 1, my: 1, tx: s1.page.x - s1.client.x, ty: s1.page.y - s1.client.y };
+        this._offset = { x: this._transform.tx, y: this._transform.ty };
+        this._layout = null;
+        this._calibration = {
+          calibrated: true,
+          source: "tap",
+          offset: { ...this._offset },
+          samples: [s1],
+          note: "\u4EFF\u5C04\u62DF\u5408\u5931\u8D25\uFF0C\u6309\u63A2\u9488\u91C7\u6837\u9000\u5316\u4E3A\u504F\u79FB\u6A21\u578B"
+        };
+        return "offset";
+      }
+      // drag/longPress 首次派发前的映射纠错（用画布中心做一次探测，不重派发探测点）
+      async ensureTapMapping() {
+        if (!this._calibration) await this.ensureCalibrated();
+        if (!this._calibration || this._calibration.source !== "rect-unverified") return;
+        const L = await this.layout();
+        const p = this.gameToPage(L.gameW / 2, L.gameH / 2);
+        const s1 = await this._probeTap(p.x, p.y);
+        await this._healMapping(s1, L.gameW / 2, L.gameH / 2);
       }
       // ---------- 布局 ----------
       async layout({ refresh = false } = {}) {
@@ -6800,12 +6893,16 @@ var require_driver = __commonJS({
         }
         let offset = this._offset || FALLBACK_OFFSET;
         if (!isFinite(offset.x) || !isFinite(offset.y)) offset = FALLBACK_OFFSET;
+        const t = this._transform || { mx: 1, my: 1, tx: offset.x, ty: offset.y };
         this._layout = {
           gameW: raw && raw.gameW || 414,
           gameH: raw && raw.gameH || 736,
           dpr: raw && raw.dpr || FALLBACK_DPR,
-          offsetX: offset.x,
-          offsetY: offset.y,
+          // offsetX/Y 是仿射的平移分量；有缩放时（scaleX/Y ≠ 1）不能直接「加」使用，统一走 gameToPage
+          offsetX: t.tx,
+          offsetY: t.ty,
+          scaleX: Math.round(t.mx * 1e3) / 1e3,
+          scaleY: Math.round(t.my * 1e3) / 1e3,
           canvasRect: raw && raw.rect
         };
         return this._layout;
@@ -6828,25 +6925,34 @@ var require_driver = __commonJS({
       async drag(from, to, opts) {
         await this.cdp.drag(from, to, opts);
       }
-      // 游戏坐标点击/拖拽/长按（首次动作前自动确保已校准，再叠加触控偏移）
+      // 游戏坐标点击/拖拽/长按：经仿射映射转页面坐标派发。
+      // rect 先验未验证时，第一次 tap 顺带校验：探针回传与目标不符会自动拟合仿射并重派发本次点击
       async tapGame(gx, gy, opts) {
         await this.ensureCalibrated();
-        const L = await this.layout();
-        await this.tap(gx + L.offsetX, gy + L.offsetY, opts);
+        const p = this.gameToPage(gx, gy);
+        if (!this._calibration || this._calibration.source !== "rect-unverified") {
+          await this.tap(p.x, p.y, opts);
+          return;
+        }
+        const s1 = await this._probeTap(p.x, p.y, 200, opts);
+        const healed = await this._healMapping(s1, gx, gy);
+        if (healed === "refit" || healed === "offset") {
+          const p2 = this.gameToPage(gx, gy);
+          await this.tap(p2.x, p2.y, opts);
+        }
       }
       async dragGame(from, to, opts) {
         await this.ensureCalibrated();
-        const L = await this.layout();
-        await this.drag(
-          { x: from.x + L.offsetX, y: from.y + L.offsetY },
-          { x: to.x + L.offsetX, y: to.y + L.offsetY },
-          opts
-        );
+        if (this._calibration && this._calibration.source === "rect-unverified") await this.ensureTapMapping();
+        const f = this.gameToPage(from.x, from.y);
+        const t = this.gameToPage(to.x, to.y);
+        await this.drag(f, t, opts);
       }
       async longPressGame(gx, gy, opts = {}) {
         await this.ensureCalibrated();
-        const L = await this.layout();
-        await this.cdp.longPress(gx + L.offsetX, gy + L.offsetY, opts);
+        if (this._calibration && this._calibration.source === "rect-unverified") await this.ensureTapMapping();
+        const p = this.gameToPage(gx, gy);
+        await this.cdp.longPress(p.x, p.y, opts);
       }
       // ---------- 状态 ----------
       // 无参时返回通用状态；传入表达式时按表达式求值（JSON 字符串会自动解析）
@@ -13107,10 +13213,12 @@ var require_fuzz = __commonJS({
               await driver.tapGame(point.x, point.y);
             } else if (type === "multiTouch") {
               const p2 = center();
+              const a = driver.gameToPage(point.x, point.y);
+              const b = driver.gameToPage(p2.x, p2.y);
               await driver.cdp.touch(
                 [
-                  { x: point.x + L.offsetX, y: point.y + L.offsetY, id: 1 },
-                  { x: p2.x + L.offsetX, y: p2.y + L.offsetY, id: 2 }
+                  { x: a.x, y: a.y, id: 1 },
+                  { x: b.x, y: b.y, id: 2 }
                 ],
                 { holdMs: 60 }
               );
@@ -13124,7 +13232,8 @@ var require_fuzz = __commonJS({
               detail = { times };
             } else if (type === "longPress") {
               const holdMs = 500 + Math.floor(rng() * 900);
-              await driver.cdp.longPress(point.x + L.offsetX, point.y + L.offsetY, { holdMs });
+              const lp = driver.gameToPage(point.x, point.y);
+              await driver.cdp.longPress(lp.x, lp.y, { holdMs });
               detail = { holdMs };
             } else if (type === "edgeTap") {
               const corners = [
@@ -15565,42 +15674,7 @@ var require_record = __commonJS({
     async function evalJSON(driver, expr) {
       return parseMaybeJSON(await driver.eval(expr));
     }
-    async function calibrateTransform(driver, L) {
-      const g1 = { x: Math.round(L.gameW * 0.3), y: Math.round(L.gameH * 0.3) };
-      const g2 = { x: Math.round(L.gameW * 0.7), y: Math.round(L.gameH * 0.7) };
-      const readProbe = async () => {
-        const r = await evalJSON(driver, READ_EXPR);
-        return r && r.probeTouch ? r.probeTouch : null;
-      };
-      await driver.tapGame(g1.x, g1.y).catch(() => null);
-      await new Promise((r) => setTimeout(r, 250));
-      const c1 = await readProbe();
-      await driver.tapGame(g2.x, g2.y).catch(() => null);
-      await new Promise((r) => setTimeout(r, 250));
-      const c2 = await readProbe();
-      if (!c1 || !c2 || !isFinite(c1.x) || !isFinite(c2.x) || g1.x === g2.x || c1.x === c2.x || c1.y === c2.y) {
-        return { calibrated: false };
-      }
-      const sx = (g2.x - g1.x) / (c2.x - c1.x);
-      const sy = (g2.y - g1.y) / (c2.y - c1.y);
-      return {
-        calibrated: true,
-        sx,
-        sy,
-        ox: g1.x - sx * c1.x,
-        oy: g1.y - sy * c1.y,
-        probes: [c1, c2],
-        anchors: [g1, g2]
-      };
-    }
-    function applyTransform(tr, x, y) {
-      if (!tr || !tr.calibrated || !isFinite(x) || !isFinite(y)) return { x, y };
-      return {
-        x: Math.round(tr.sx * x + tr.ox),
-        y: Math.round(tr.sy * y + tr.oy)
-      };
-    }
-    function classifyActions(events, tr) {
+    function classifyActions(events) {
       const actions = [];
       let cur = null;
       for (const e of events || []) {
@@ -15612,14 +15686,14 @@ var require_record = __commonJS({
           cur.lastY = e.y;
         } else if ((e.type === "end" || e.type === "cancel") && cur) {
           const dt = e.t - cur.t0;
-          const from = applyTransform(tr, cur.x0, cur.y0);
+          const x = Math.round(cur.x0);
+          const y = Math.round(cur.y0);
           if (cur.moved > 12) {
-            const to = applyTransform(tr, cur.lastX, cur.lastY);
-            actions.push({ type: "drag", fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, t: cur.t0 });
+            actions.push({ type: "drag", fromX: x, fromY: y, toX: Math.round(cur.lastX), toY: Math.round(cur.lastY), t: cur.t0 });
           } else if (dt >= 500 && e.type === "end") {
-            actions.push({ type: "longPress", x: from.x, y: from.y, holdMs: Math.min(3e3, dt), t: cur.t0 });
+            actions.push({ type: "longPress", x, y, holdMs: Math.min(3e3, dt), t: cur.t0 });
           } else if (e.type === "end") {
-            actions.push({ type: "tap", x: from.x, y: from.y, t: cur.t0 });
+            actions.push({ type: "tap", x, y, t: cur.t0 });
           }
           cur = null;
         }
@@ -15629,22 +15703,17 @@ var require_record = __commonJS({
       });
       return actions;
     }
-    async function startRecord(driver, { calibrate = true } = {}) {
+    async function startRecord(driver) {
+      await driver.ensureTapMapping().catch(() => null);
       const installed = await evalJSON(driver, INSTALL_EXPR);
       if (!installed || !installed.ok) {
         return { ok: false, reason: installed && installed.reason || "\u5B89\u88C5\u8BB0\u5F55\u5668\u5931\u8D25" };
-      }
-      let tr = { calibrated: false };
-      if (calibrate) {
-        const L = await driver.layout({ refresh: true });
-        tr = await calibrateTransform(driver, L);
       }
       await evalJSON(driver, RESET_EVENTS_EXPR);
       return {
         ok: true,
         recording: true,
-        calibration: tr.calibrated ? { calibrated: true, sx: Math.round(tr.sx * 1e3) / 1e3, sy: Math.round(tr.sy * 1e3) / 1e3, ox: Math.round(tr.ox), oy: Math.round(tr.oy) } : { calibrated: false, note: "\u53CC\u70B9\u6821\u51C6\u672A\u6210\u529F\uFF08\u63A2\u9488\u65E0\u56DE\u4F20\uFF09\uFF0C\u56DE\u653E\u5750\u6807\u53EF\u80FD\u504F\u79FB" },
-        hint: '\u73B0\u5728\u5728\u6A21\u62DF\u5668\u91CC\u4EBA\u5DE5\u64CD\u4F5C\uFF1B\u5B8C\u6210\u540E wxgame_record {action:"stop"} \u5BFC\u51FA\uFF08\u5355 case \u5EFA\u8BAE 60 \u6B65\u5185\uFF0C\u4E0E\u5B98\u65B9\u5F55\u5236\u63D2\u4EF6\u4E00\u81F4\uFF09'
+        hint: '\u73B0\u5728\u5728\u6A21\u62DF\u5668\u91CC\u4EBA\u5DE5\u64CD\u4F5C\uFF1B\u5B8C\u6210\u540E wxgame_record {action:"stop"} \u5BFC\u51FA\uFF08\u5355 case \u5EFA\u8BAE 60 \u6B65\u5185\uFF0C\u4E0E\u5B98\u65B9\u5F55\u5236\u63D2\u4EF6\u4E00\u81F4\uFF09\u3002\u56DE\u653E\u5750\u6807\u5373\u6E38\u620F\u5750\u6807\uFF0Cwxgame_replay \u76F4\u63A5\u53EF\u7528'
       };
     }
     async function statusRecord(driver) {
@@ -15656,15 +15725,13 @@ var require_record = __commonJS({
       const r = await evalJSON(driver, READ_EXPR);
       if (!r || !r.ok) return { ok: false, reason: "\u672A\u5728\u5F55\u5236\u72B6\u6001" };
       const rec = r.events || [];
-      const tr = driver.__recordTransform || null;
-      const actions = classifyActions(rec, tr);
+      const actions = classifyActions(rec);
       const file = path.join(driver.artifactsDir, "traces", "record-" + stamp() + ".json");
       const data = {
         kind: "record",
         at: (/* @__PURE__ */ new Date()).toISOString(),
         events: rec.length,
         durationMs: rec.length ? rec[rec.length - 1].t - rec[0].t : 0,
-        calibration: tr || { calibrated: false },
         actions
       };
       try {
@@ -15674,27 +15741,18 @@ var require_record = __commonJS({
         return { ok: false, reason: "\u5199\u5165\u5931\u8D25: " + e.message };
       }
       await evalJSON(driver, CLEAR_EXPR);
-      driver.__recordTransform = null;
       return {
         ok: true,
         actions: actions.length,
         events: rec.length,
         durationMs: data.durationMs,
-        calibrated: !!(tr && tr.calibrated),
         file,
         preview: actions.slice(0, 10),
         hint: actions.length ? '\u7528 wxgame_replay {file:"' + path.relative(driver.artifactsDir, file) + '"} \u56DE\u653E\uFF1B\u56DE\u653E\u524D\u53EF\u52A0 wxgame_trace \u6355\u6349\u5F02\u5E38' : "\u5F55\u5230\u4E86 0 \u4E2A\u5B8C\u6574\u624B\u52BF\uFF08\u53EA\u6709 move \u6CA1\u6709\u6210\u5BF9 start/end\uFF09"
       };
     }
-    async function start2(driver, opts) {
-      const res = await startRecord(driver, opts);
-      if (res.ok && res.calibration && res.calibration.calibrated) {
-        const c = res.calibration;
-        driver.__recordTransform = { calibrated: true, sx: c.sx, sy: c.sy, ox: c.ox, oy: c.oy };
-      } else {
-        driver.__recordTransform = null;
-      }
-      return res;
+    async function start2(driver) {
+      return startRecord(driver);
     }
     async function stop(driver) {
       return stopRecord(driver);
@@ -15939,7 +15997,7 @@ var require_server = __commonJS({
     var { exportMinigametest, saveExport } = require_export_test();
     var PROMPTS = require_prompts();
     var SERVER_NAME = "wechat-minigame-autotest";
-    var SERVER_VERSION = "2.2.1";
+    var SERVER_VERSION = "2.2.2";
     var TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname;
     var driver = null;
     var tracer = null;
@@ -16229,7 +16287,7 @@ var require_server = __commonJS({
     var TOOLS = [
       {
         name: "wxgame_attach",
-        description: "\u9644\u7740\u5230\u5FAE\u4FE1\u5F00\u53D1\u8005\u5DE5\u5177\u91CC\u8FD0\u884C\u7684\u5C0F\u6E38\u620F\u6E32\u67D3\u9875\uFF08\u9700\u5DF2\u7528 --remote-debugging-port=9222 \u542F\u52A8\uFF09\u3002\u9ED8\u8BA4\u7528 canvas \u9875\u9762\u77E9\u5F62\u63A8\u5BFC\u89E6\u63A7\u504F\u79FB\uFF08\u4E0D\u4EA7\u751F\u89E6\u6478\uFF09\uFF1B\u53EA\u6709\u62FF\u4E0D\u5230\u77E9\u5F62\u65F6\u624D\u7528\u63A2\u9488\u70B9\u51FB\u6821\u51C6\u3002",
+        description: "\u9644\u7740\u5230\u5FAE\u4FE1\u5F00\u53D1\u8005\u5DE5\u5177\u91CC\u8FD0\u884C\u7684\u5C0F\u6E38\u620F\u6E32\u67D3\u9875\uFF08\u9700\u5DF2\u7528 --remote-debugging-port=9222 \u542F\u52A8\uFF09\u3002\u89E6\u63A7\u6620\u5C04\u81EA\u52A8\u6821\u51C6\uFF1A\u5148\u7528 canvas \u77E9\u5F62\u505A\u96F6\u89E6\u6478\u5148\u9A8C\uFF0C\u7B2C\u4E00\u6B21\u771F\u5B9E\u89E6\u6478\u65F6\u7528\u63A2\u9488\u56DE\u4F20\u6821\u9A8C\uFF1B\u504F\u5DEE\u8D85\u5BB9\u5DEE\u4F1A\u81EA\u52A8\u62DF\u5408\u4EFF\u5C04\u6620\u5C04\uFF08page = m\xB7game + t\uFF0C\u5B9E\u6D4B\u90E8\u5206\u5E03\u5C40\u5B58\u5728 ~0.94 \u7F29\u653E\u4E0E\u9519\u8BEF rect \u539F\u70B9\uFF09\u5E76\u91CD\u6D3E\u53D1\u672C\u6B21\u89E6\u6478\u3002",
         inputSchema: {
           type: "object",
           properties: {
@@ -16489,12 +16547,11 @@ var require_server = __commonJS({
       },
       {
         name: "wxgame_record",
-        description: "\u672C\u5730\u5F55\u5236\u56DE\u653E\uFF1Astart \u540E\u5728\u6A21\u62DF\u5668\u91CC\u4EBA\u5DE5\u64CD\u4F5C\uFF0C\u89E6\u6478\u5E8F\u5217\u88AB\u5F55\u4E0B\uFF1Bstop \u5BFC\u51FA\u4E3A replay \u6587\u4EF6\uFF08\u6E38\u620F\u5750\u6807\u5DF2\u6821\u51C6\uFF09\uFF0C\u7528 wxgame_replay \u56DE\u653E\u3002\u9002\u5408\u300C\u7B56\u5212/\u6D4B\u8BD5\u81EA\u5DF1\u73A9\u4E00\u904D\u5173\u952E\u8DEF\u5F84\uFF0CAI \u8D1F\u8D23\u56DE\u653E\u4E0E\u65AD\u8A00\u300D\u3002start \u65F6\u4F1A\u6D3E\u53D1\u4E24\u4E2A\u6821\u51C6\u89E6\u6478\u6D4B\u51FA\u5750\u6807\u53D8\u6362\u3002",
+        description: "\u672C\u5730\u5F55\u5236\u56DE\u653E\uFF1Astart \u540E\u5728\u6A21\u62DF\u5668\u91CC\u4EBA\u5DE5\u64CD\u4F5C\uFF0C\u89E6\u6478\u5E8F\u5217\u88AB\u5F55\u4E0B\uFF1Bstop \u5BFC\u51FA\u4E3A replay \u6587\u4EF6\uFF08\u8BB0\u5F55\u5750\u6807\u5373\u6E38\u620F\u5750\u6807\uFF09\uFF0C\u7528 wxgame_replay \u56DE\u653E\u3002\u9002\u5408\u300C\u7B56\u5212/\u6D4B\u8BD5\u81EA\u5DF1\u73A9\u4E00\u904D\u5173\u952E\u8DEF\u5F84\uFF0CAI \u8D1F\u8D23\u56DE\u653E\u4E0E\u65AD\u8A00\u300D\u3002",
         inputSchema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["start", "status", "stop"], description: "start \u5F00\u59CB\u5F55\u5236 | status \u67E5\u770B\u8FDB\u5EA6 | stop \u5BFC\u51FA\uFF0C\u9ED8\u8BA4 status" },
-            calibrate: { type: "boolean", description: "start \u65F6\u662F\u5426\u505A\u53CC\u70B9\u5750\u6807\u6821\u51C6\uFF08\u4F1A\u6D3E\u53D1\u4E24\u6B21\u89E6\u6478\uFF09\uFF0C\u9ED8\u8BA4 true" }
+            action: { type: "string", enum: ["start", "status", "stop"], description: "start \u5F00\u59CB\u5F55\u5236 | status \u67E5\u770B\u8FDB\u5EA6 | stop \u5BFC\u51FA\uFF0C\u9ED8\u8BA4 status" }
           }
         },
         outputSchema: {
@@ -16510,7 +16567,7 @@ var require_server = __commonJS({
           const d = await ensureDriver();
           const action = args.action || "status";
           if (action === "start") {
-            const out2 = await record.start(d, { calibrate: args.calibrate !== false });
+            const out2 = await record.start(d);
             return { content: [jsonText(out2)], structuredContent: out2 };
           }
           if (action === "stop") {

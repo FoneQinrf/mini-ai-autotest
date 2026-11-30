@@ -210,7 +210,7 @@ async function main() {
     )
 
     const recStart = parseOf(await call('wxgame_record', { action: 'start' }))
-    check('wxgame_record start', recStart.ok === true, `校准 ${recStart.calibration && recStart.calibration.calibrated ? '成功' : '跳过'}`)
+    check('wxgame_record start', recStart.ok === true, '记录器已安装（坐标即游戏坐标，回放直接可用）')
     await call('wxgame_tap', { x: 100, y: 200 })
     await new Promise((r) => setTimeout(r, 300))
     const recStop = parseOf(await call('wxgame_record', { action: 'stop' }))

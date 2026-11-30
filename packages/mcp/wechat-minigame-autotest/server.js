@@ -35,7 +35,7 @@ const { exportMinigametest, saveExport } = require('./lib/export-test')
 const PROMPTS = require('./lib/prompts')
 
 const SERVER_NAME = 'wechat-minigame-autotest'
-const SERVER_VERSION = '2.2.1'
+const SERVER_VERSION = '2.2.2'
 // 被安装进 node_modules（npx / npm i）时包目录不可靠，产物改写到当前工作目录
 const TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname
 
@@ -372,7 +372,7 @@ const TOOLS = [
   {
     name: 'wxgame_attach',
     description:
-      '附着到微信开发者工具里运行的小游戏渲染页（需已用 --remote-debugging-port=9222 启动）。默认用 canvas 页面矩形推导触控偏移（不产生触摸）；只有拿不到矩形时才用探针点击校准。',
+      '附着到微信开发者工具里运行的小游戏渲染页（需已用 --remote-debugging-port=9222 启动）。触控映射自动校准：先用 canvas 矩形做零触摸先验，第一次真实触摸时用探针回传校验；偏差超容差会自动拟合仿射映射（page = m·game + t，实测部分布局存在 ~0.94 缩放与错误 rect 原点）并重派发本次触摸。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -634,12 +634,11 @@ const TOOLS = [
   {
     name: 'wxgame_record',
     description:
-      '本地录制回放：start 后在模拟器里人工操作，触摸序列被录下；stop 导出为 replay 文件（游戏坐标已校准），用 wxgame_replay 回放。适合「策划/测试自己玩一遍关键路径，AI 负责回放与断言」。start 时会派发两个校准触摸测出坐标变换。',
+      '本地录制回放：start 后在模拟器里人工操作，触摸序列被录下；stop 导出为 replay 文件（记录坐标即游戏坐标），用 wxgame_replay 回放。适合「策划/测试自己玩一遍关键路径，AI 负责回放与断言」。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['start', 'status', 'stop'], description: 'start 开始录制 | status 查看进度 | stop 导出，默认 status' },
-        calibrate: { type: 'boolean', description: 'start 时是否做双点坐标校准（会派发两次触摸），默认 true' }
+        action: { type: 'string', enum: ['start', 'status', 'stop'], description: 'start 开始录制 | status 查看进度 | stop 导出，默认 status' }
       }
     },
     outputSchema: {
@@ -655,7 +654,7 @@ const TOOLS = [
       const d = await ensureDriver()
       const action = args.action || 'status'
       if (action === 'start') {
-        const out = await record.start(d, { calibrate: args.calibrate !== false })
+        const out = await record.start(d)
         return { content: [jsonText(out)], structuredContent: out }
       }
       if (action === 'stop') {
