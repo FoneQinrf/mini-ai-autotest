@@ -35,7 +35,7 @@ const { exportMinigametest, saveExport } = require('./lib/export-test')
 const PROMPTS = require('./lib/prompts')
 
 const SERVER_NAME = 'wechat-minigame-autotest'
-const SERVER_VERSION = '2.2.0'
+const SERVER_VERSION = '2.2.1'
 // 被安装进 node_modules（npx / npm i）时包目录不可靠，产物改写到当前工作目录
 const TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname
 
@@ -393,7 +393,7 @@ const TOOLS = [
         },
         artifactsDir: {
           type: 'string',
-          description: '产物目录（绝对路径或相对当前目录）。优先级：本参数 > MINIGAME_ARTIFACTS_DIR > <被测工程>/test-artifacts/'
+          description: '产物目录（绝对路径或相对当前目录）。优先级：本参数 > MINIGAME_ARTIFACTS_DIR > <被测工程>/.wx-autotest/'
         }
       }
     },
@@ -1393,7 +1393,7 @@ const TOOLS = [
   {
     name: 'wxgame_report',
     description:
-      '生成单文件 HTML 测试报告与 JUnit XML：含运行摘要、自动判异常、异常聚类与修复建议、性能与基线对比、视觉判定、异常堆栈与源码行定位、覆盖率、时间线、截图与复现命令。数据取自最近一次 autoplay / explore / ci。',
+      '生成单文件 HTML 测试报告与 JUnit XML：含运行摘要、自动判异常、异常聚类与修复建议、性能与基线对比、视觉判定、异常堆栈与源码行定位、覆盖率、时间线、截图与复现命令。数据取自最近一次 run / autoplay / explore / ci。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1404,7 +1404,7 @@ const TOOLS = [
       }
     },
     handler: async (args) => {
-      if (!lastRun) throw new Error('还没有运行记录，请先执行 wxgame_autoplay / wxgame_explore / wxgame_ci')
+      if (!lastRun) throw new Error('还没有运行记录，请先执行 wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci')
       const artifactsDir =
         (driver && driver.artifactsDir) || process.env.MINIGAME_ARTIFACTS_DIR || path.join(TOOL_DIR, 'artifacts')
       const { baseline } = baselineFor(driver)
@@ -1438,7 +1438,7 @@ const TOOLS = [
       '对最近一次运行做自动异常归因、异常聚类与修复建议、覆盖盲区、性能回退分析（规则引擎），返回假设、聚类、置信度、代码定位与建议补测点。',
     inputSchema: { type: 'object', properties: {} },
     handler: async () => {
-      if (!lastRun) throw new Error('还没有运行记录，请先执行 wxgame_autoplay / wxgame_explore / wxgame_ci')
+      if (!lastRun) throw new Error('还没有运行记录，请先执行 wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci')
       const { baseline } = baselineFor(driver)
       const perf = lastRun.perf || lastPerf || (lastRun.run && lastRun.run.performance) || null
       const analysis = analyzeRun({
@@ -2358,6 +2358,7 @@ const TOOLS = [
           }
         },
         captureOnFail: { type: 'boolean', description: '失败时是否截图留证，默认 true' },
+        title: { type: 'string', description: '用例标题，写进运行记录与后续 wxgame_report' },
         ...SCREENCAST_PARAMS
       },
       required: ['steps']
@@ -2368,6 +2369,30 @@ const TOOLS = [
         runSteps(d, args.steps, { captureOnFail: args.captureOnFail, resolve: resolvePath, onLog: (line) => process.stderr.write(line + '\n') })
       )
       const { failInline, ...out } = res
+      // run 也是一次运行：写入运行记录，跑完直接 wxgame_report / wxgame_analyze 出报告
+      const anomalies = tracer && tracer.all ? tracer.all() : []
+      lastRun = {
+        run: {
+          at: new Date().toISOString(),
+          mode: 'run',
+          title: args.title || null,
+          durationMs: res.durationMs,
+          steps: res.steps,
+          executed: res.executed,
+          ok: res.ok,
+          failed: res.failed || null,
+          failShot: res.failShot || null,
+          anomalies,
+          anomalyCount: anomalies.length,
+          anomalyKinds: [...new Set(anomalies.map((a) => a.kind))],
+          performance: null
+        },
+        anomalies,
+        trace: anomalies,
+        coverage: null,
+        perf: lastPerf,
+        runResults: res.results || []
+      }
       const content = [jsonText(out)]
       if (failInline) content.push({ type: 'image', data: failInline.toString('base64'), mimeType: 'image/png' })
       if (res.screencast) {
@@ -2598,7 +2623,7 @@ function hintForError(message) {
   if (/缺少必填参数: steps/.test(msg)) return 'steps 至少要有一步，每步必须有 type；可参考 tools/list 里 wxgame_run 的参数说明。'
   if (/检查点不存在/.test(msg)) return '先用 wxgame_checkpoint {action:"save", name:"..."} 创建基线。'
   if (/尚未启动覆盖率/.test(msg)) return '先调用 wxgame_coverage {action:"start"}。'
-  if (/还没有运行记录|还没有性能数据/.test(msg)) return '先执行 wxgame_autoplay / wxgame_explore / wxgame_ci。'
+  if (/还没有运行记录|还没有性能数据/.test(msg)) return '先执行 wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci。'
   if (/超时/.test(msg)) return '可适当增大超时参数，或确认游戏已进入可交互状态。'
   return null
 }

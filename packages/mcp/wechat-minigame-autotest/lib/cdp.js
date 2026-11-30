@@ -34,15 +34,33 @@ async function listTargets(port = 9222) {
 
 // 工程窗口目标形如 file://.../electron-project.html?projectpath=%2FUsers%2Fxxx%2Fgame
 // 解析出被测工程根目录，用于把产物写进被测工程
-function findProjectPath(targets) {
-  for (const t of targets) {
-    const url = t.url || ''
+// 从工程窗口 URL 解析被测工程根目录。
+// 多工程窗口同时打开时，按附着的 gamePage 会话号（/game/sN/）与工程窗口 devid=sN 配对，
+// 保证产物目录跟着「实际测试的那个游戏」走；配对不上才回退第一个工程窗口。
+function findProjectPath(targets, gamePageUrl) {
+  const parse = (url) => {
     const m = /electron-project\.html\?.*projectpath=([^&]+)/.exec(url)
-    if (!m) continue
+    if (!m) return null
     try {
       const p = decodeURIComponent(m[1])
       if (p && p.startsWith('/')) return p
     } catch (e) {}
+    return null
+  }
+  const session = gamePageUrl ? (/\/game\/s(\d+)\//.exec(gamePageUrl) || [])[1] : null
+  if (session != null) {
+    for (const t of targets) {
+      const url = t.url || ''
+      const sid = (/[?&](?:devid|winId)=s(\d+)\b/.exec(url) || [])[1]
+      if (sid === session) {
+        const p = parse(url)
+        if (p) return p
+      }
+    }
+  }
+  for (const t of targets) {
+    const p = parse(t.url || '')
+    if (p) return p
   }
   return null
 }
@@ -99,7 +117,8 @@ class CdpClient {
       })
     })
     // 从开发者工具工程窗口目标里解析被测工程根目录（electron-project.html?projectpath=/xxx）
-    const projectPath = findProjectPath(targets)
+    // 按附着页的会话号配对，避免多工程窗口时产物写到别的工程
+    const projectPath = findProjectPath(targets, target.url)
     const client = new CdpClient(ws, target, port, { contextExpr })
     client.projectPath = projectPath
     return client

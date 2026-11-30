@@ -26,7 +26,7 @@
 | `coverage` | 开启 JS 精确覆盖率，默认 false。需要开发者工具以 `--remote-debugging-port` 启动；开启时会关闭并重开项目 |
 | `debugPort` | 远程调试端口，默认 9222（仅 `coverage: true` 时用） |
 
-返回：框架、产物目录、源码目录、页面清单、tab 页、入口页、sourcemap 情况、仍在生效的 mock、是否复用会话、`artifactsDir`（产物目录，默认 `<被测工程>/test-artifacts/`）、`jsCoverage` 是否开启（失败时 `coverageError`）。
+返回：框架、产物目录、源码目录、页面清单、tab 页、入口页、sourcemap 情况、仍在生效的 mock、是否复用会话、`artifactsDir`（产物目录，默认 `<被测工程>/.wx-autotest/`）、`jsCoverage` 是否开启（失败时 `coverageError`）。
 
 ### `wxmp_inspect_page`
 
@@ -103,7 +103,7 @@
 | `embedAll` | 通过步骤的截图也内嵌进 HTML，默认只内嵌失败步骤 |
 | `clearRecords` | 生成后清空用例与异常记录，默认 false |
 
-产出 `<产物目录>/reports/wxmp-report-<时间>.html` 与同名 `.xml`（JUnit），产物目录默认 `<被测工程>/test-artifacts/`。开启过 JS 覆盖率时另有 `<产物目录>/coverage/jscoverage-<时间>/`。
+产出 `<产物目录>/reports/wxmp-report-<时间>.html` 与同名 `.xml`（JUnit），产物目录默认 `<被测工程>/.wx-autotest/`。开启过 JS 覆盖率时另有 `<产物目录>/coverage/jscoverage-<时间>/`。
 
 ### `wxmp_reset_session`
 
@@ -116,7 +116,7 @@
 
 ### `wxmp_capture_screenshot`
 
-无必填参数。保存到 `<产物目录>/shots/`（默认 `<被测工程>/test-artifacts/shots/`），返回文件路径。
+无必填参数。保存到 `<产物目录>/shots/`（默认 `<被测工程>/.wx-autotest/shots/`），返回文件路径。
 
 | 参数 | 说明 |
 |---|---|
@@ -141,4 +141,4 @@ fullPage 注意事项：
 | 变量 | 作用 |
 |---|---|
 | `WECHAT_DEVTOOLS_CLI` | 开发者工具 CLI 路径，默认 `/Applications/wechatwebdevtools.app/Contents/MacOS/cli` |
-| `WXMP_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 `test-artifacts/` 默认值）。不设时默认写到被测工程下；无工程上下文时回退包目录 `artifacts/`（装进 node_modules 时为当前工作目录） |
+| `WXMP_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 `.wx-autotest/` 默认值）。不设时默认写到被测工程下；无工程上下文时回退包目录 `artifacts/`（装进 node_modules 时为当前工作目录） |

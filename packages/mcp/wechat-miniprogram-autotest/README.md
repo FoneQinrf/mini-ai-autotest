@@ -127,8 +127,8 @@ wxmp_close_project
 
 ## 产物
 
-默认写到**被测工程**下的 `test-artifacts/`（attach 时按 `project` 参数确定，目录未被 git 忽略时自动往被测工程
-`.gitignore` 追加一行）。优先级：`WXMP_ARTIFACTS_DIR` > `<被测工程>/test-artifacts/` > 包目录 `artifacts/`
+默认写到**被测工程**下的 `.wx-autotest/`（隐藏目录，attach 时按 `project` 参数确定，目录未被 git 忽略时自动往被测工程
+`.gitignore` 追加一行）。优先级：`WXMP_ARTIFACTS_DIR` > `<被测工程>/.wx-autotest/` > 包目录 `artifacts/`
 （被安装进 `node_modules` 时为当前工作目录）。`wxmp_attach_project` 返回里有 `artifactsDir`。
 
 - `reports/wxmp-report-<时间>.html` / `.xml`：HTML 报告与 JUnit
@@ -140,7 +140,7 @@ wxmp_close_project
 | 变量 | 作用 |
 |---|---|
 | `WECHAT_DEVTOOLS_CLI` | 开发者工具 CLI 路径 |
-| `WXMP_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 `test-artifacts/` 默认值） |
+| `WXMP_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 `.wx-autotest/` 默认值） |
 
 ## 已知限制
 

@@ -1,6 +1,6 @@
 {
   "name": "wechat-miniprogram-autotest",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "微信小程序自动化测试 MCP 服务（模拟器）：导航 / 元素交互 / 页面巡检 / 接口 mock / 异常回源码行 / 访问覆盖率 / JS 精确覆盖率 / HTML+JUnit 报告；协议层用官方 SDK + zod",
   "main": "server.js",
   "bin": {

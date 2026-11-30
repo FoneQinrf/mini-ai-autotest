@@ -74694,15 +74694,16 @@ var require_server3 = __commonJS({
     var CLI = process.env.WECHAT_DEVTOOLS_CLI || "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
     var DEFAULT_PORT = 9420;
     var DEFAULT_DEBUG_PORT = 9222;
-    var ARTIFACTS_SUBDIR = "test-artifacts";
+    var ARTIFACTS_SUBDIR = ".wx-autotest";
     var ARTIFACTS_DIR = process.env.WXMP_ARTIFACTS_DIR || path.join(/[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname, "artifacts");
     function ensureGitIgnore(projectRoot) {
       try {
         const gi = path.join(projectRoot, ".gitignore");
         const entry = ARTIFACTS_SUBDIR + "/";
+        const esc = ARTIFACTS_SUBDIR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         if (fs.existsSync(gi)) {
           const txt = fs.readFileSync(gi, "utf8");
-          if (!new RegExp("(^|\\n)\\s*" + ARTIFACTS_SUBDIR + "/?\\s*(\\n|$)").test(txt)) {
+          if (!new RegExp("(^|\\n)\\s*" + esc + "/?\\s*(\\n|$)").test(txt)) {
             fs.appendFileSync(gi, (txt.endsWith("\n") ? "" : "\n") + "\n# AI \u81EA\u52A8\u5316\u6D4B\u8BD5\u4EA7\u7269\n" + entry + "\n");
           }
         } else if (fs.existsSync(path.join(projectRoot, ".git"))) {
@@ -75158,7 +75159,7 @@ ${JSON.stringify(r.element, null, 1)}`;
           mocked: z.array(STR),
           reused: B,
           page: STR,
-          artifactsDir: STR.optional().describe("\u6D4B\u8BD5\u4EA7\u7269\u76EE\u5F55\uFF08\u622A\u56FE/\u62A5\u544A/\u8986\u76D6\u7387\uFF09\uFF0C\u9ED8\u8BA4 <\u88AB\u6D4B\u5DE5\u7A0B>/test-artifacts/"),
+          artifactsDir: STR.optional().describe("\u6D4B\u8BD5\u4EA7\u7269\u76EE\u5F55\uFF08\u622A\u56FE/\u62A5\u544A/\u8986\u76D6\u7387\uFF09\uFF0C\u9ED8\u8BA4 <\u88AB\u6D4B\u5DE5\u7A0B>/.wx-autotest/"),
           jsCoverage: B.optional().describe("JS \u7CBE\u786E\u8986\u76D6\u7387\u662F\u5426\u5DF2\u5F00\u542F"),
           coverageError: STR.optional(),
           ...TAIL

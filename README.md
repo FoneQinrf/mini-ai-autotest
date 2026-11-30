@@ -144,7 +144,7 @@ cp -R /路径/mini-ai-autotest/packages/skills/wechat-miniprogram-autotest <客�
 | 变量 | 作用 |
 |---|---|
 | `WECHAT_DEVTOOLS_CLI` | 开发者工具 CLI 路径（小程序包用），默认 `/Applications/wechatwebdevtools.app/Contents/MacOS/cli` |
-| `WXMP_ARTIFACTS_DIR` / `MINIGAME_ARTIFACTS_DIR` | 产物目录（优先级高于默认值）。不设时产物默认写到被测工程下的 `test-artifacts/`；解析不到被测工程时回退包目录 `artifacts/`（包被安装进 `node_modules` 时为当前工作目录下的 `artifacts/`） |
+| `WXMP_ARTIFACTS_DIR` / `MINIGAME_ARTIFACTS_DIR` | 产物目录（优先级高于默认值）。不设时产物默认写到被测工程下的 `.wx-autotest/`（隐藏目录，git 忽略一行即可）；解析不到被测工程时回退包目录 `artifacts/`（包被安装进 `node_modules` 时为当前工作目录下的 `artifacts/`） |
 
 在 MCP 配置的服务条目里加 `"env": { "变量名": "值" }`。
 

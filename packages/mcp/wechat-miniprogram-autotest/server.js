@@ -21,9 +21,10 @@ const SERVER_VERSION = '0.4.0'
 const CLI = process.env.WECHAT_DEVTOOLS_CLI || '/Applications/wechatwebdevtools.app/Contents/MacOS/cli'
 const DEFAULT_PORT = 9420
 const DEFAULT_DEBUG_PORT = 9222 // 开发者工具远程调试端口（JS 覆盖率用）
-// 产物目录：环境变量显式指定优先；否则跟随被测工程，写到 <工程>/test-artifacts/（attach 时确定）
-// 被安装进 node_modules（npx / npm i）且没解析到工程时，回退写到当前工作目录
-const ARTIFACTS_SUBDIR = 'test-artifacts'
+// 产物目录：环境变量显式指定优先；否则跟随被测工程，写到 <工程>/.wx-autotest/（attach 时确定）
+// 隐藏目录方便 git 忽略（与小游戏包保持同一约定）；被安装进 node_modules（npx / npm i）
+// 且没解析到工程时，回退写到当前工作目录
+const ARTIFACTS_SUBDIR = '.wx-autotest'
 let ARTIFACTS_DIR = process.env.WXMP_ARTIFACTS_DIR || path.join(/[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname, 'artifacts')
 
 // 测试产物会污染被测工程的 git 状态：目录未被忽略时自动补一行 .gitignore
@@ -31,9 +32,11 @@ function ensureGitIgnore(projectRoot) {
   try {
     const gi = path.join(projectRoot, '.gitignore')
     const entry = ARTIFACTS_SUBDIR + '/'
+    // 目录名含点（.wx-autotest），拼进正则前转义，避免 . 匹配任意字符
+    const esc = ARTIFACTS_SUBDIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     if (fs.existsSync(gi)) {
       const txt = fs.readFileSync(gi, 'utf8')
-      if (!new RegExp('(^|\\n)\\s*' + ARTIFACTS_SUBDIR + '/?\\s*(\\n|$)').test(txt)) {
+      if (!new RegExp('(^|\\n)\\s*' + esc + '/?\\s*(\\n|$)').test(txt)) {
         fs.appendFileSync(gi, (txt.endsWith('\n') ? '' : '\n') + '\n# AI 自动化测试产物\n' + entry + '\n')
       }
     } else if (fs.existsSync(path.join(projectRoot, '.git'))) {
@@ -429,7 +432,7 @@ const TOOLS = [
     },
     output: {
       ok: B, project: STR, miniprogramRoot: STR, sourceRoot: STR, framework: STR, port: N, pages: z.array(STR), tabs: z.array(STR), entry: STR,
-      sourcemap: z.unknown().optional(), mocked: z.array(STR), reused: B, page: STR, artifactsDir: STR.optional().describe('测试产物目录（截图/报告/覆盖率），默认 <被测工程>/test-artifacts/'),
+      sourcemap: z.unknown().optional(), mocked: z.array(STR), reused: B, page: STR, artifactsDir: STR.optional().describe('测试产物目录（截图/报告/覆盖率），默认 <被测工程>/.wx-autotest/'),
       jsCoverage: B.optional().describe('JS 精确覆盖率是否已开启'), coverageError: STR.optional(), ...TAIL
     },
     handler: async (a) => {

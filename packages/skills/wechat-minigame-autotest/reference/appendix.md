@@ -59,15 +59,15 @@ GameGlobal.databus.frame > 100                     // 帧循环在推进
 
 ## 产物与证据
 
-产物默认写到**被测工程**下的 `test-artifacts/`：`wxgame_attach` 时自动从开发者工具工程窗口（`electron-project.html?projectpath=…`）
+产物默认写到**被测工程**下的 `.wx-autotest/`（隐藏目录）：`wxgame_attach` 时自动从开发者工具工程窗口（`electron-project.html?projectpath=…`）
 解析被测工程根目录；解析不到时回退到 MCP 包目录的 `artifacts/`（装进 node_modules 时为当前工作目录）。
-目录优先级：`wxgame_attach {artifactsDir}` 显式指定 > `MINIGAME_ARTIFACTS_DIR` > 被测工程 `test-artifacts/` > 包目录回退。
-产物目录未被 git 忽略时会自动往被测工程 `.gitignore` 追加 `test-artifacts/`（工程没有 `.git` 时跳过）。
+目录优先级：`wxgame_attach {artifactsDir}` 显式指定 > `MINIGAME_ARTIFACTS_DIR` > 被测工程 `.wx-autotest/` > 包目录回退。
+产物目录未被 git 忽略时会自动往被测工程 `.gitignore` 追加 `.wx-autotest/`（工程没有 `.git` 时跳过）。
 
 产物按类型分目录，不平铺在根目录：
 
 ```
-<被测工程>/test-artifacts/          #（或包目录 artifacts/ 回退）
+<被测工程>/.wx-autotest/          # 隐藏目录（或包目录 artifacts/ 回退）
 ├── shots/                  # 截图证据
 ├── baselines/              # 基线
 │   └── checkpoints/        # 命名检查点基线 + index.json
@@ -100,7 +100,7 @@ GameGlobal.databus.frame > 100                     // 帧循环在推进
 
 | 变量 | 作用 |
 | --- | --- |
-| `MINIGAME_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 test-artifacts/ 默认值） |
+| `MINIGAME_ARTIFACTS_DIR` | 产物目录（优先级高于被测工程 .wx-autotest/ 默认值） |
 | `MINIGAME_CDP_PORT` | CDP 端口，默认 9222 |
 | `MINIGAME_PROJECT_ROOT` | 工程根目录（sourceMap 缺 sourcesContent 时读取源码） |
 | `MINIGAME_VISION_ENDPOINT` / `MINIGAME_VISION_MODEL` / `MINIGAME_VISION_API_KEY` | 视觉模型 |

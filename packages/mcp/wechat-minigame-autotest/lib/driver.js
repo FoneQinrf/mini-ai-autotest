@@ -13,17 +13,20 @@ const { findTemplate, aHash, resizePng } = require('./matcher')
 const FALLBACK_OFFSET = { x: 26, y: 152 }
 const FALLBACK_DPR = 2
 
-// 产物目录名：产物默认写到被测工程下的 test-artifacts/
-const ARTIFACTS_SUBDIR = 'test-artifacts'
+// 产物目录名：产物默认写到被测工程下的 .wx-autotest/（隐藏目录，git 忽略一行即可；
+// 同时也是导出的测试脚本 / 录制回放文件 / 节点树等全部测试产物的统一落脚点）
+const ARTIFACTS_SUBDIR = '.wx-autotest'
 
 // 测试产物会污染被测工程的 git 状态：目录未被忽略时自动补一行 .gitignore
 function ensureGitIgnore(projectRoot) {
   try {
     const gi = path.join(projectRoot, '.gitignore')
     const entry = ARTIFACTS_SUBDIR + '/'
+    // 目录名含点（.wx-autotest），拼进正则前转义，避免 . 匹配任意字符
+    const esc = ARTIFACTS_SUBDIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     if (fs.existsSync(gi)) {
       const txt = fs.readFileSync(gi, 'utf8')
-      if (!new RegExp('(^|\\n)\\s*' + ARTIFACTS_SUBDIR + '/?\\s*(\\n|$)').test(txt)) {
+      if (!new RegExp('(^|\\n)\\s*' + esc + '/?\\s*(\\n|$)').test(txt)) {
         fs.appendFileSync(gi, (txt.endsWith('\n') ? '' : '\n') + '\n# AI 自动化测试产物\n' + entry + '\n')
       }
     } else if (fs.existsSync(path.join(projectRoot, '.git'))) {
@@ -162,7 +165,7 @@ const LAYOUT_EXPR = `(() => {
 class GameDriver {
   constructor(opts = {}) {
     this.port = opts.port || Number(process.env.MINIGAME_CDP_PORT) || 9222
-    // 产物目录优先级：attach 显式指定 > 环境变量 > 被测工程下 test-artifacts/ > 包目录（或 node_modules 时的 cwd）
+    // 产物目录优先级：attach 显式指定 > 环境变量 > 被测工程下 .wx-autotest/ > 包目录（或 node_modules 时的 cwd）
     this.explicitArtifactsDir = opts.artifactsDir ? path.resolve(opts.artifactsDir) : null
     this.artifactsDir =
       this.explicitArtifactsDir ||
@@ -174,7 +177,7 @@ class GameDriver {
     this._offset = null
   }
 
-  // attach 后调用：优先级 explicitArtifactsDir > MINIGAME_ARTIFACTS_DIR > <被测工程>/test-artifacts/ > 构造时默认
+  // attach 后调用：优先级 explicitArtifactsDir > MINIGAME_ARTIFACTS_DIR > <被测工程>/.wx-autotest/ > 构造时默认
   // 工程根目录来源：attach 参数 > 开发者工具工程窗口解析 > MINIGAME_PROJECT_ROOT 环境变量
   applyArtifactsPolicy(projectRoot) {
     this.projectRoot = projectRoot || this.projectRoot || null

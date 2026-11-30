@@ -3788,16 +3788,31 @@ var require_cdp = __commonJS({
     async function listTargets(port = 9222) {
       return httpGetJSON(port, "/json/list");
     }
-    function findProjectPath(targets) {
-      for (const t of targets) {
-        const url = t.url || "";
+    function findProjectPath(targets, gamePageUrl) {
+      const parse = (url) => {
         const m = /electron-project\.html\?.*projectpath=([^&]+)/.exec(url);
-        if (!m) continue;
+        if (!m) return null;
         try {
           const p = decodeURIComponent(m[1]);
           if (p && p.startsWith("/")) return p;
         } catch (e) {
         }
+        return null;
+      };
+      const session = gamePageUrl ? (/\/game\/s(\d+)\//.exec(gamePageUrl) || [])[1] : null;
+      if (session != null) {
+        for (const t of targets) {
+          const url = t.url || "";
+          const sid = (/[?&](?:devid|winId)=s(\d+)\b/.exec(url) || [])[1];
+          if (sid === session) {
+            const p = parse(url);
+            if (p) return p;
+          }
+        }
+      }
+      for (const t of targets) {
+        const p = parse(t.url || "");
+        if (p) return p;
       }
       return null;
     }
@@ -3850,7 +3865,7 @@ var require_cdp = __commonJS({
             reject(e);
           });
         });
-        const projectPath = findProjectPath(targets);
+        const projectPath = findProjectPath(targets, target.url);
         const client = new _CdpClient(ws, target, port, { contextExpr });
         client.projectPath = projectPath;
         return client;
@@ -6478,14 +6493,15 @@ var require_driver = __commonJS({
     var { findTemplate, aHash, resizePng } = require_matcher();
     var FALLBACK_OFFSET = { x: 26, y: 152 };
     var FALLBACK_DPR = 2;
-    var ARTIFACTS_SUBDIR = "test-artifacts";
+    var ARTIFACTS_SUBDIR = ".wx-autotest";
     function ensureGitIgnore(projectRoot) {
       try {
         const gi = path.join(projectRoot, ".gitignore");
         const entry = ARTIFACTS_SUBDIR + "/";
+        const esc = ARTIFACTS_SUBDIR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         if (fs.existsSync(gi)) {
           const txt = fs.readFileSync(gi, "utf8");
-          if (!new RegExp("(^|\\n)\\s*" + ARTIFACTS_SUBDIR + "/?\\s*(\\n|$)").test(txt)) {
+          if (!new RegExp("(^|\\n)\\s*" + esc + "/?\\s*(\\n|$)").test(txt)) {
             fs.appendFileSync(gi, (txt.endsWith("\n") ? "" : "\n") + "\n# AI \u81EA\u52A8\u5316\u6D4B\u8BD5\u4EA7\u7269\n" + entry + "\n");
           }
         } else if (fs.existsSync(path.join(projectRoot, ".git"))) {
@@ -6617,7 +6633,7 @@ var require_driver = __commonJS({
         this._layout = null;
         this._offset = null;
       }
-      // attach 后调用：优先级 explicitArtifactsDir > MINIGAME_ARTIFACTS_DIR > <被测工程>/test-artifacts/ > 构造时默认
+      // attach 后调用：优先级 explicitArtifactsDir > MINIGAME_ARTIFACTS_DIR > <被测工程>/.wx-autotest/ > 构造时默认
       // 工程根目录来源：attach 参数 > 开发者工具工程窗口解析 > MINIGAME_PROJECT_ROOT 环境变量
       applyArtifactsPolicy(projectRoot) {
         this.projectRoot = projectRoot || this.projectRoot || null;
@@ -15923,7 +15939,7 @@ var require_server = __commonJS({
     var { exportMinigametest, saveExport } = require_export_test();
     var PROMPTS = require_prompts();
     var SERVER_NAME = "wechat-minigame-autotest";
-    var SERVER_VERSION = "2.2.0";
+    var SERVER_VERSION = "2.2.1";
     var TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname;
     var driver = null;
     var tracer = null;
@@ -16234,7 +16250,7 @@ var require_server = __commonJS({
             },
             artifactsDir: {
               type: "string",
-              description: "\u4EA7\u7269\u76EE\u5F55\uFF08\u7EDD\u5BF9\u8DEF\u5F84\u6216\u76F8\u5BF9\u5F53\u524D\u76EE\u5F55\uFF09\u3002\u4F18\u5148\u7EA7\uFF1A\u672C\u53C2\u6570 > MINIGAME_ARTIFACTS_DIR > <\u88AB\u6D4B\u5DE5\u7A0B>/test-artifacts/"
+              description: "\u4EA7\u7269\u76EE\u5F55\uFF08\u7EDD\u5BF9\u8DEF\u5F84\u6216\u76F8\u5BF9\u5F53\u524D\u76EE\u5F55\uFF09\u3002\u4F18\u5148\u7EA7\uFF1A\u672C\u53C2\u6570 > MINIGAME_ARTIFACTS_DIR > <\u88AB\u6D4B\u5DE5\u7A0B>/.wx-autotest/"
             }
           }
         },
@@ -17216,7 +17232,7 @@ var require_server = __commonJS({
       },
       {
         name: "wxgame_report",
-        description: "\u751F\u6210\u5355\u6587\u4EF6 HTML \u6D4B\u8BD5\u62A5\u544A\u4E0E JUnit XML\uFF1A\u542B\u8FD0\u884C\u6458\u8981\u3001\u81EA\u52A8\u5224\u5F02\u5E38\u3001\u5F02\u5E38\u805A\u7C7B\u4E0E\u4FEE\u590D\u5EFA\u8BAE\u3001\u6027\u80FD\u4E0E\u57FA\u7EBF\u5BF9\u6BD4\u3001\u89C6\u89C9\u5224\u5B9A\u3001\u5F02\u5E38\u5806\u6808\u4E0E\u6E90\u7801\u884C\u5B9A\u4F4D\u3001\u8986\u76D6\u7387\u3001\u65F6\u95F4\u7EBF\u3001\u622A\u56FE\u4E0E\u590D\u73B0\u547D\u4EE4\u3002\u6570\u636E\u53D6\u81EA\u6700\u8FD1\u4E00\u6B21 autoplay / explore / ci\u3002",
+        description: "\u751F\u6210\u5355\u6587\u4EF6 HTML \u6D4B\u8BD5\u62A5\u544A\u4E0E JUnit XML\uFF1A\u542B\u8FD0\u884C\u6458\u8981\u3001\u81EA\u52A8\u5224\u5F02\u5E38\u3001\u5F02\u5E38\u805A\u7C7B\u4E0E\u4FEE\u590D\u5EFA\u8BAE\u3001\u6027\u80FD\u4E0E\u57FA\u7EBF\u5BF9\u6BD4\u3001\u89C6\u89C9\u5224\u5B9A\u3001\u5F02\u5E38\u5806\u6808\u4E0E\u6E90\u7801\u884C\u5B9A\u4F4D\u3001\u8986\u76D6\u7387\u3001\u65F6\u95F4\u7EBF\u3001\u622A\u56FE\u4E0E\u590D\u73B0\u547D\u4EE4\u3002\u6570\u636E\u53D6\u81EA\u6700\u8FD1\u4E00\u6B21 run / autoplay / explore / ci\u3002",
         inputSchema: {
           type: "object",
           properties: {
@@ -17227,7 +17243,7 @@ var require_server = __commonJS({
           }
         },
         handler: async (args) => {
-          if (!lastRun) throw new Error("\u8FD8\u6CA1\u6709\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u5148\u6267\u884C wxgame_autoplay / wxgame_explore / wxgame_ci");
+          if (!lastRun) throw new Error("\u8FD8\u6CA1\u6709\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u5148\u6267\u884C wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci");
           const artifactsDir = driver && driver.artifactsDir || process.env.MINIGAME_ARTIFACTS_DIR || path.join(TOOL_DIR, "artifacts");
           const { baseline } = baselineFor(driver);
           const perf = lastRun.perf || lastPerf || lastRun.run && lastRun.run.performance || null;
@@ -17259,7 +17275,7 @@ var require_server = __commonJS({
         description: "\u5BF9\u6700\u8FD1\u4E00\u6B21\u8FD0\u884C\u505A\u81EA\u52A8\u5F02\u5E38\u5F52\u56E0\u3001\u5F02\u5E38\u805A\u7C7B\u4E0E\u4FEE\u590D\u5EFA\u8BAE\u3001\u8986\u76D6\u76F2\u533A\u3001\u6027\u80FD\u56DE\u9000\u5206\u6790\uFF08\u89C4\u5219\u5F15\u64CE\uFF09\uFF0C\u8FD4\u56DE\u5047\u8BBE\u3001\u805A\u7C7B\u3001\u7F6E\u4FE1\u5EA6\u3001\u4EE3\u7801\u5B9A\u4F4D\u4E0E\u5EFA\u8BAE\u8865\u6D4B\u70B9\u3002",
         inputSchema: { type: "object", properties: {} },
         handler: async () => {
-          if (!lastRun) throw new Error("\u8FD8\u6CA1\u6709\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u5148\u6267\u884C wxgame_autoplay / wxgame_explore / wxgame_ci");
+          if (!lastRun) throw new Error("\u8FD8\u6CA1\u6709\u8FD0\u884C\u8BB0\u5F55\uFF0C\u8BF7\u5148\u6267\u884C wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci");
           const { baseline } = baselineFor(driver);
           const perf = lastRun.perf || lastPerf || lastRun.run && lastRun.run.performance || null;
           const analysis = analyzeRun({
@@ -18146,6 +18162,7 @@ var require_server = __commonJS({
               }
             },
             captureOnFail: { type: "boolean", description: "\u5931\u8D25\u65F6\u662F\u5426\u622A\u56FE\u7559\u8BC1\uFF0C\u9ED8\u8BA4 true" },
+            title: { type: "string", description: "\u7528\u4F8B\u6807\u9898\uFF0C\u5199\u8FDB\u8FD0\u884C\u8BB0\u5F55\u4E0E\u540E\u7EED wxgame_report" },
             ...SCREENCAST_PARAMS
           },
           required: ["steps"]
@@ -18158,6 +18175,29 @@ var require_server = __commonJS({
             () => runSteps(d, args.steps, { captureOnFail: args.captureOnFail, resolve: resolvePath, onLog: (line) => process.stderr.write(line + "\n") })
           );
           const { failInline, ...out } = res;
+          const anomalies = tracer && tracer.all ? tracer.all() : [];
+          lastRun = {
+            run: {
+              at: (/* @__PURE__ */ new Date()).toISOString(),
+              mode: "run",
+              title: args.title || null,
+              durationMs: res.durationMs,
+              steps: res.steps,
+              executed: res.executed,
+              ok: res.ok,
+              failed: res.failed || null,
+              failShot: res.failShot || null,
+              anomalies,
+              anomalyCount: anomalies.length,
+              anomalyKinds: [...new Set(anomalies.map((a) => a.kind))],
+              performance: null
+            },
+            anomalies,
+            trace: anomalies,
+            coverage: null,
+            perf: lastPerf,
+            runResults: res.results || []
+          };
           const content = [jsonText(out)];
           if (failInline) content.push({ type: "image", data: failInline.toString("base64"), mimeType: "image/png" });
           if (res.screencast) {
@@ -18374,7 +18414,7 @@ var require_server = __commonJS({
       if (/缺少必填参数: steps/.test(msg)) return "steps \u81F3\u5C11\u8981\u6709\u4E00\u6B65\uFF0C\u6BCF\u6B65\u5FC5\u987B\u6709 type\uFF1B\u53EF\u53C2\u8003 tools/list \u91CC wxgame_run \u7684\u53C2\u6570\u8BF4\u660E\u3002";
       if (/检查点不存在/.test(msg)) return '\u5148\u7528 wxgame_checkpoint {action:"save", name:"..."} \u521B\u5EFA\u57FA\u7EBF\u3002';
       if (/尚未启动覆盖率/.test(msg)) return '\u5148\u8C03\u7528 wxgame_coverage {action:"start"}\u3002';
-      if (/还没有运行记录|还没有性能数据/.test(msg)) return "\u5148\u6267\u884C wxgame_autoplay / wxgame_explore / wxgame_ci\u3002";
+      if (/还没有运行记录|还没有性能数据/.test(msg)) return "\u5148\u6267\u884C wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci\u3002";
       if (/超时/.test(msg)) return "\u53EF\u9002\u5F53\u589E\u5927\u8D85\u65F6\u53C2\u6570\uFF0C\u6216\u786E\u8BA4\u6E38\u620F\u5DF2\u8FDB\u5165\u53EF\u4EA4\u4E92\u72B6\u6001\u3002";
       return null;
     }

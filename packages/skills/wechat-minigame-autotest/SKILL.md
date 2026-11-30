@@ -141,21 +141,24 @@ wxgame_replay {file:"traces/explore-<时间>.json"}   # 精确复现
 
 ## 产物目录
 
-产物默认写到**被测工程**下的 `test-artifacts/`：attach 时自动从开发者工具工程窗口解析被测工程根目录。
+产物默认写到**被测工程**下的 `.wx-autotest/`（隐藏目录）：attach 时自动从开发者工具工程窗口解析被测工程根目录。
 该目录未被 git 忽略时会自动往被测工程 `.gitignore` 追加一行（无 `.git` 的目录跳过）。目录结构：
 
 ```
-<被测工程>/test-artifacts/
+<被测工程>/.wx-autotest/          # 隐藏目录，git 忽略一行即可
 ├── shots/                  # 截图证据
 ├── baselines/              # 基线（视觉、性能、命名检查点）
 ├── diffs/                  # 差异图
-├── traces/                 # 过程数据（explore / autoplay / ci / 网络录制 / detailFile）
+├── traces/                 # 过程数据（explore / autoplay / ci / 网络录制 / 录制回放 record-*）
 ├── coverage/               # 原始覆盖率
+├── nodes/                  # 节点树 JSON
+├── cpuprofile/             # CPU Profile（可进 Chrome DevTools）
+├── exports/                # 导出的官方 MiniGameTest test.js
 ├── reports/                # HTML 报告 + JUnit
 └── screencast/<时间>/       # 录屏关键帧
 ```
 
-- 优先级：`wxgame_attach {artifactsDir}` 显式指定 > `MINIGAME_ARTIFACTS_DIR` 环境变量 > 被测工程 `test-artifacts/`。
+- 优先级：`wxgame_attach {artifactsDir}` 显式指定 > `MINIGAME_ARTIFACTS_DIR` 环境变量 > 被测工程 `.wx-autotest/`。
 - 解析不到工程根目录（或想集中存放）时回退到包目录 `artifacts/`（装进 node_modules 时为当前工作目录）。
 - 工具回传的路径都是相对产物目录的相对路径（如 `shots/run-fail-….png`）；`wxgame_attach` 的返回里有 `projectRoot` 与 `artifactsDir` 可确认落盘位置。
 

@@ -127,10 +127,11 @@ wxgame_ci {seconds:30, title:"每日回归"}
 
 ## 产物
 
-默认写到**被测工程**下的 `test-artifacts/`：`wxgame_attach` 自动从开发者工具工程窗口解析被测工程根目录，
+默认写到**被测工程**下的 `.wx-autotest/`（隐藏目录）：`wxgame_attach` 自动从开发者工具工程窗口解析被测工程根目录，
 也可用 `wxgame_attach {projectRoot}` 指定。优先级：`wxgame_attach {artifactsDir}` > `MINIGAME_ARTIFACTS_DIR` >
-`<被测工程>/test-artifacts/` > 包目录 `artifacts/`（被安装进 `node_modules` 时为当前工作目录）。
-目录未被 git 忽略时会自动往被测工程 `.gitignore` 追加 `test-artifacts/`。
+`<被测工程>/.wx-autotest/` > 包目录 `artifacts/`（被安装进 `node_modules` 时为当前工作目录）。
+目录未被 git 忽略时会自动往被测工程 `.gitignore` 追加 `.wx-autotest/`。测试中生成的脚本（导出的 MiniGameTest test.js、
+录制回放文件、节点树 JSON 等）也统一落在这个目录下。
 
 - `reports/report-<时间>.html` / `.xml`：HTML 报告与 JUnit
 - `traces/autoplay-<时间>.jsonl`、`traces/explore-<时间>.json`：事件流与动作序列（可 `wxgame_replay`）

@@ -14,7 +14,7 @@
 | `deep` | 深度测试：帧稳定性、CPU 节流、故障注入、沙箱、时钟快进、泄漏 |
 
 报告可用 resource 读取：`resources/list` 列出 `minigame://artifacts/reports/<文件>`（产物目录下的 reports/，默认
-`<被测工程>/test-artifacts/reports/`；HTML 会去掉内嵌图片，避免占上下文）与 `minigame://config/gameplay`（玩法配置）；
+`<被测工程>/.wx-autotest/reports/`；HTML 会去掉内嵌图片，避免占上下文）与 `minigame://config/gameplay`（玩法配置）；
 跑过一次后有 `minigame://runs/latest`。
 
 ## 视觉回归

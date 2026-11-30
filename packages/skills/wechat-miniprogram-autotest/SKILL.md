@@ -28,7 +28,7 @@ wxmp_attach_project {project:"/work/mini-app"}          # 第一步，必须是�
 wxmp_inspect_page                                        # 看当前页有哪些可交互元素与可用选择器
 wxmp_run_steps {title:"用例名", steps:[...]}             # 核心：一次下发多步
 wxmp_list_exceptions                                     # 本次会话的异常（带源码行）与 warn/error 日志
-wxmp_generate_report {title:"..."}                       # <被测工程>/test-artifacts/reports/wxmp-report-<时间>.html + .xml
+wxmp_generate_report {title:"..."}                       # <被测工程>/.wx-autotest/reports/wxmp-report-<时间>.html + .xml
 wxmp_close_project                                       # 结束
 ```
 
@@ -69,7 +69,7 @@ wxmp_close_project                                       # 结束
 | 怎么开 | 默认就有 | `wxmp_attach_project {project, coverage: true}` |
 | 含义 | 访问了几页、点过几个可定位元素 | V8 统计的源码行 / 分支 / 函数执行次数 |
 | 前置 | 无 | 开发者工具以 `--remote-debugging-port` 启动；产物带 sourcemap |
-| 产物 | 报告里的一行汇总 | 报告里的逐文件表 + `<被测工程>/test-artifacts/coverage/jscoverage-<时间>/`（istanbul HTML、lcov、coverage-final.json） |
+| 产物 | 报告里的一行汇总 | 报告里的逐文件表 + `<被测工程>/.wx-autotest/coverage/jscoverage-<时间>/`（istanbul HTML、lcov、coverage-final.json） |
 
 - JS 覆盖率从启动开始统计，首页初始渲染也算在内；开启时会关闭并重开项目。
 - 只做功能测试时不要开。连不上调试端口会直接报错并给出启动命令，不会静默降级。
@@ -95,12 +95,12 @@ wxmp_close_project                                       # 结束
 
 ## 产物目录
 
-产物默认写到**被测工程**下的 `test-artifacts/`（attach 时按 `project` 参数确定；该目录未被 git 忽略时会自动往
+产物默认写到**被测工程**下的 `.wx-autotest/`（隐藏目录，attach 时按 `project` 参数确定；该目录未被 git 忽略时会自动往
 被测工程 `.gitignore` 追加一行）。可用 `WXMP_ARTIFACTS_DIR` 覆盖（优先级更高）；无工程上下文时回退到包目录
 `artifacts/`，被安装进 `node_modules`（npx / npm i）时回退到当前工作目录。产物按类型分目录，不平铺在根目录：
 
 ```
-<被测工程>/test-artifacts/
+<被测工程>/.wx-autotest/          # 隐藏目录，git 忽略一行即可
 ├── shots/                          # 截图证据
 ├── coverage/jscoverage-<时间>/      # istanbul HTML、lcov.info、coverage-final.json
 └── reports/                        # wxmp-report-<时间>.html + .xml（JUnit）
