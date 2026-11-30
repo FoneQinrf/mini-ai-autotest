@@ -196,6 +196,14 @@ class CdpClient {
     } catch (e) {
       // 部分老版本内核无 Log 域，忽略
     }
+    // 解除模拟器被遮挡时的渲染节流：窗口不在前台时 Electron 会把帧率压到 ~1fps，
+    // Input.dispatchTouchEvent 随之超时。置前 + 焦点仿真后恢复正常，两命令都幂等
+    try {
+      await this.send('Page.bringToFront', {}, 3000)
+      await this.send('Emulation.setFocusEmulationEnabled', { enabled: true }, 3000)
+    } catch (e) {
+      // 内核不支持时忽略
+    }
     await this.waitGameContext(contextTimeoutMs)
     return this
   }
@@ -319,6 +327,10 @@ class CdpClient {
 
   // ---------- 触摸注入（坐标均为页面 CSS 像素） ----------
   _point(x, y, id = 1) {
+    if (!isFinite(x) || !isFinite(y)) {
+      // CDP 对 NaN 坐标只回笼统的 Invalid parameters；这里提前给出可定位的原因
+      throw new Error('触控坐标无效（NaN）：通常由触控偏移校准失败导致，可重新 wxgame_attach 校准')
+    }
     return { x, y, id, radiusX: 2, radiusY: 2, force: 1 }
   }
 

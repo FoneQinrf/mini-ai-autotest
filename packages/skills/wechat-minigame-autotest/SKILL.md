@@ -34,11 +34,57 @@ wxgame_run {steps:[
 ]}
 ```
 
-- 步骤类型：`screenshot` `findImage` `tap` `longPress` `drag` `waitFor` `assert` `state` `eval` `sleep`。
+- 步骤类型：`screenshot` `findImage` `tap` `longPress` `drag` `waitFor` `assert` `state` `eval` `sleep`，
+  以及节点树步骤 `nodeFind` `nodeTap` `assertNode`（引擎游戏优先用，见下节）。
 - `as` 保存结果，后续用 `use:"名字"` 取坐标；`onFail`：`stop`（默认）/ `continue` / `skip`。
 - 失败时 `isError:true` 并自动截图留证。详见 [reference/tools.md](reference/tools.md)。
 
 单个动作才用 `wxgame_tap` / `wxgame_drag` / `wxgame_wait_for` / `wxgame_assert`。
+
+## 引擎节点树（Cocos / Laya / Egret 优先通道）
+
+对齐官方 MiniGameTest 接入规范（`GameGlobal.engineTest.getSceneTree`）；游戏没适配时自动注入运行时适配器，不改游戏源码：
+
+```
+wxgame_node_tree                    # 读树（source=engine 或 injected-cocos/laya/egret）
+wxgame_node_find {name:"start"}     # 语义查找，返回带 centerX/centerY 的匹配
+wxgame_node_tap  {path:"main/Canvas/Btn"}   # 按节点点击，中心坐标自动换算
+wxgame_node_hittest {x:195,y:400}   # 命中预判：点击是否被浮层拦截（responsible）
+```
+
+- **比截图找图稳**：按名字/类型找节点，不怕换皮肤、改分辨率。
+- **点前知道点不点得动**：`responsible=false` 说明被遮挡/无监听，`node_tap` 默认拒绝并给出拦截者。
+- 节点树不可用（自研/旧引擎）时回退图像/状态通道——`available:false` 是正常降级，不是错误。
+- `wxgame_run` 里同样可用：`{type:"nodeFind", path:"...", as:"btn"}` → `{type:"tap", use:"btn"}`。
+
+## 人工录制 → AI 回放
+
+```
+wxgame_record {action:"start"}      # 开始录制（自动双点校准坐标变换）
+# …人在模拟器里玩…
+wxgame_record {action:"stop"}       # 导出 traces/record-<时间>.json（游戏坐标）
+wxgame_replay {file:"traces/record-<时间>.json"}
+```
+
+## 性能定位到代码行
+
+```
+wxgame_perf {action:"profile", seconds:5}   # CPU Profile：top 自耗时函数 + sourceMap 源码行
+```
+
+完整 `.cpuprofile` 落盘（artifacts/cpuprofile/），可拖进 Chrome DevTools Performance 看火焰图；
+报告里的 `standards` 字段按微信云测大盘口径（FPS≥30、堆增幅≤30%、冷启动≤5s）给达标判定。
+
+## 云测真机桥接
+
+本地跑通的流程一键生成官方框架脚本，提交「云测试服务 → 自定义测试」在真机执行：
+
+```
+wxgame_export_minigametest {steps:[…wxgame_run 的步骤…], title:"…"}
+```
+
+tap/drag/节点步骤完整映射；表达式断言导出为 TODO 注释（返回 `unmapped` 清单），改写成
+`assertNodeSelector` 后即可上传。
 
 ## 自动跑 + 自动判 + 报告
 

@@ -115,12 +115,18 @@ async function main() {
       'wxgame_lifecycle',
       'wxgame_invariants',
       'wxgame_checkpoint',
-      'wxgame_emulate'
+      'wxgame_emulate',
+      'wxgame_node_tree',
+      'wxgame_node_find',
+      'wxgame_node_tap',
+      'wxgame_node_hittest',
+      'wxgame_record',
+      'wxgame_export_minigametest'
     ]
     const missing = need.filter((n) => !names.includes(n))
     check(
       'tools/list 工具齐全',
-      missing.length === 0 && names.length === 33,
+      missing.length === 0 && names.length === 39,
       `${names.length} 个${missing.length ? '，缺: ' + missing.join(',') : ''}`
     )
 
@@ -180,6 +186,59 @@ async function main() {
       'wxgame_perf 基线对比',
       perfCmp.comparable === true,
       `FPS ${perfCmp.performance ? perfCmp.performance.fpsAvg : '-'} 回退 ${(perfCmp.regressions || []).length} 条`
+    )
+
+    // ---- v2.2.0 官方测试工具对齐能力：节点树 / CPU Profile / 录制 / 云测脚本导出 ----
+    const nodeTree = parseOf(await call('wxgame_node_tree', {}))
+    check(
+      'wxgame_node_tree 降级提示',
+      nodeTree.available === true || (nodeTree.available === false && !!nodeTree.reason),
+      nodeTree.available
+        ? `source=${nodeTree.source} 节点 ${nodeTree.nodeCount}`
+        : `reason=${nodeTree.reason}`
+    )
+    const nodeHit = parseOf(await call('wxgame_node_hittest', { x: 195, y: 400 }, 20000).catch(() => ({ content: [] })))
+    if (nodeTree.available) {
+      check('wxgame_node_hittest', typeof nodeHit.hit === 'boolean', `hit=${nodeHit.hit} node=${nodeHit.node ? nodeHit.node.path : '-'}`)
+    }
+
+    const cpuProf = parseOf(await call('wxgame_perf', { action: 'profile', seconds: 2, topN: 3 }, 30000))
+    check(
+      'wxgame_perf CPU Profile',
+      cpuProf.ok === true && cpuProf.samples > 0 && Array.isArray(cpuProf.top),
+      `样本 ${cpuProf.samples} top ${cpuProf.top.length} 条${cpuProf.profileFile ? ' 已落盘' : ''}`
+    )
+
+    const recStart = parseOf(await call('wxgame_record', { action: 'start' }))
+    check('wxgame_record start', recStart.ok === true, `校准 ${recStart.calibration && recStart.calibration.calibrated ? '成功' : '跳过'}`)
+    await call('wxgame_tap', { x: 100, y: 200 })
+    await new Promise((r) => setTimeout(r, 300))
+    const recStop = parseOf(await call('wxgame_record', { action: 'stop' }))
+    const recFirst = (recStop.preview || [])[0]
+    check(
+      'wxgame_record 录制导出',
+      recStop.ok === true && recStop.actions >= 1 && !!recStop.file && fs.existsSync(recStop.file),
+      `动作 ${recStop.actions} 首动作 ${recFirst ? `(${recFirst.x},${recFirst.y}) 期望≈(100,200)` : '-'}`
+    )
+
+    const exportRes = parseOf(
+      await call('wxgame_export_minigametest', {
+        steps: [
+          { type: 'nodeFind', path: 'main/Canvas/PageContainer', as: 'page1' },
+          { type: 'tap', use: 'page1' },
+          { type: 'tap', x: 100, y: 200 },
+          { type: 'drag', fromX: 100, fromY: 500, toX: 300, toY: 500 },
+          { type: 'assert', expr: 'score>0', message: '分数为正' },
+          { type: 'sleep', ms: 500 }
+        ],
+        title: 'smoke2 导出'
+      })
+    )
+    const exportCode = (exportRes.fullCode || '') + (exportRes.codePreview || '')
+    check(
+      'wxgame_export_minigametest',
+      exportRes.mapped >= 4 && /findPath|c\.tap\(|c\.swipe\(/.test(exportCode),
+      `映射 ${exportRes.mapped}/${exportRes.steps} 文件 ${exportRes.file ? path.basename(exportRes.file) : '未落盘(离线模式)'}`
     )
 
     const vai = parseOf(await call('wxgame_visual_ai', {}))

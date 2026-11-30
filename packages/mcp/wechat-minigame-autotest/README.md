@@ -8,10 +8,12 @@
 ## 能做什么
 
 - 截图、找图（像素级匹配）、点击、长按、拖拽、等待、断言，以及一次下发多步的 `wxgame_run`。
-- 自动游玩、探索式测试、回放、视觉判定、模糊测试。
-- 异常追踪与源码行定位、覆盖率、性能基线 / 帧稳定性 / CPU 节流、网络监测 / 弱网 / 录制回放。
+- **引擎节点树**（对齐官方 MiniGameTest 接入规范）：自带 engineTest 直接读；Cocos/Laya/Egret 未适配时运行时注入适配器，语义节点选择、点击命中预判（浮层遮挡判定）。
+- 自动游玩、探索式测试、回放、**本地录制**（人工玩一遍，AI 回放断言）、视觉判定、模糊测试。
+- 异常追踪与源码行定位、覆盖率、性能基线 / 帧稳定性 / **CPU Profile**（top 函数 + 源码行，.cpuprofile 可进 Chrome DevTools）、网络监测 / 弱网 / 录制回放。
 - wx API 故障注入、支付广告沙箱、泄漏监控、长稳、生命周期、上线前自检。
-- HTML + JUnit 报告，`wxgame_ci` 一条命令跑完。
+- HTML + JUnit 报告（含微信云测大盘口径达标判定），`wxgame_ci` 一条命令跑完。
+- **云测桥接**：`wxgame_export_minigametest` 把本地跑通的步骤生成官方 MiniGameTest test.js，提交云测真机执行。
 
 ## 前置条件
 
@@ -93,17 +95,18 @@ node server.js
 
 注册后重启客户端会话。
 
-## 工具（32 个）
+## 工具（39 个）
 
 | 类别 | 工具 |
 |---|---|
 | 连接 | `wxgame_attach` `wxgame_layout` |
+| 节点树 | `wxgame_node_tree` `wxgame_node_find` `wxgame_node_tap` `wxgame_node_hittest` |
 | 基础动作 | `wxgame_screenshot` `wxgame_stitch` `wxgame_find_image` `wxgame_tap` `wxgame_drag` `wxgame_state` `wxgame_eval` `wxgame_wait_for` `wxgame_assert` `wxgame_run` |
-| 自动化 | `wxgame_autoplay` `wxgame_explore` `wxgame_replay` `wxgame_trace` `wxgame_coverage` `wxgame_visual_check` `wxgame_visual_ai` `wxgame_invariants` `wxgame_checkpoint` |
-| 性能与网络 | `wxgame_perf` `wxgame_network` `wxgame_emulate` |
+| 自动化 | `wxgame_autoplay` `wxgame_explore` `wxgame_replay` `wxgame_record` `wxgame_trace` `wxgame_coverage` `wxgame_visual_check` `wxgame_visual_ai` `wxgame_invariants` `wxgame_checkpoint` |
+| 性能与网络 | `wxgame_perf`（含 CPU Profile）`wxgame_network` `wxgame_emulate` |
 | 高可用 | `wxgame_fuzz` `wxgame_soak` `wxgame_lifecycle` `wxgame_inject` |
 | 一条命令 | `wxgame_ci` `wxgame_preflight` |
-| 报告 | `wxgame_report` `wxgame_analyze` |
+| 报告与导出 | `wxgame_report` `wxgame_analyze` `wxgame_export_minigametest` |
 | 辅助 | `wxgame_install_probe` |
 
 每个工具的参数见 [tools.md](../../skills/wechat-minigame-autotest/reference/tools.md)。
@@ -159,7 +162,7 @@ npm install
 npm run build                  # 产出 dist/server.js（见「安装与注册」方式 1）
 npm start                      # 启动服务（stdio）
 npm run smoke                  # 冒烟自测（需要开发者工具在运行并打开工程）
-npm run smoke2                 # 新版能力冒烟，29 项
+npm run smoke2                 # 新版能力冒烟，32 项（含节点树 / CPU Profile / 录制 / 云测导出）
 npm pack                       # 打包
 ```
 

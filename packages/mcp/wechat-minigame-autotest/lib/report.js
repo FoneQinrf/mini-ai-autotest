@@ -118,8 +118,35 @@ function analyzeRun({ anomalies = [], coverage = null, perf = null, baseline = n
     clusters,
     coverageGaps,
     perf: perf || null,
-    perfRegression
+    perfRegression,
+    // 官方大盘评测口径（微信云测）对齐的达标判定：数据缺项时给 null 不判定
+    standards: assessStandards(perf)
   }
+}
+
+// 对齐微信云测「大盘评测标准」的三个核心指标：启动耗时、帧率、内存增长。
+// 阈值取云测公开口径的常见判定线（冷启动 5s / 平均 FPS≥30 / 长稳堆增长≤30%），可按项目调整。
+function assessStandards(perf) {
+  if (!perf) return null
+  const out = {
+    source: '微信云测大盘评测标准（对齐）',
+    criteria: []
+  }
+  if (typeof perf.fpsAvg === 'number') {
+    out.criteria.push({ name: '平均帧率', value: perf.fpsAvg, unit: 'fps', pass: perf.fpsAvg >= 30, threshold: '>= 30' })
+  }
+  const heapGrowth = typeof perf.heapUsedMaxMB === 'number' && typeof perf.heapUsedAvgMB === 'number' && perf.heapUsedAvgMB > 0
+    ? Math.round(((perf.heapUsedMaxMB - perf.heapUsedAvgMB) / perf.heapUsedAvgMB) * 1000) / 10
+    : null
+  if (heapGrowth != null) {
+    out.criteria.push({ name: '堆内存峰值增幅', value: heapGrowth, unit: '%', pass: heapGrowth <= 30, threshold: '<= 30' })
+  }
+  if (typeof perf.coldStartMs === 'number') {
+    out.criteria.push({ name: '冷启动首帧', value: perf.coldStartMs, unit: 'ms', pass: perf.coldStartMs <= 5000, threshold: '<= 5000' })
+  }
+  if (!out.criteria.length) return null
+  out.allPass = out.criteria.every((c) => c.pass)
+  return out
 }
 
 function fileToDataUri(file) {

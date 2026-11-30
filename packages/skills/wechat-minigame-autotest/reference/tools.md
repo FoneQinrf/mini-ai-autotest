@@ -8,6 +8,10 @@
 | --- | --- |
 | `attach` | 附着模拟器、注入触摸 / 渲染探针，由画布矩形推导触控偏移（默认不产生触摸）。自动解析被测工程，产物默认写到 `<被测工程>/test-artifacts/`；可用 `projectRoot` 指定工程、`artifactsDir` 指定产物目录 |
 | `layout` | 画布尺寸、dpr、触控偏移 |
+| `node_tree` | 引擎节点树（官方 engineTest 或运行时注入适配器）；完整树落盘 nodes/，内联裁剪到 depth（默认 3） |
+| `node_find` | 按 `name`（包含或 /正则/i）、`type`、`class`、`visible`、`responsible` 过滤节点，返回带 centerX/centerY 的匹配 |
+| `node_tap` | 按节点 `name` 或 `path` 点击中心；`responsible=false` 默认拒绝（被遮挡点不生效），`force:true` 强制 |
+| `node_hittest` | 命中预判：给游戏坐标，返回实际接收事件的节点与 blocking 拦截者——点之前验证「点了会不会生效」 |
 | `run` | 批量脚本：一次调用执行多步，只回最终结果 |
 | `screenshot` | 截图；`clip` 裁剪、`scale` 缩放（默认 0.5）、`save` 只回路径 |
 | `stitch` | 长图拼接：把多张分段 PNG 拼成一张长图（`direction` 纵/横、`overlap` 裁掉相邻重叠） |
@@ -16,6 +20,7 @@
 | `state` | 通用状态（`GameGlobal.databus`、`__main.player`、触摸探针），或传 `expr`；只读 |
 | `eval` | 在游戏上下文执行任意 JS 表达式 |
 | `wait_for` / `assert` | 轮询等待 / 立即断言 |
+| `record` | 本地录制：start（双点校准坐标变换）→ 人工操作 → stop 导出 replay 文件 |
 | `install_probe` | 重新注入触摸探针，确认触摸是否真的到达游戏 |
 
 ## 测试与诊断
@@ -34,8 +39,9 @@
 | `preflight` | 上线前自检：必需 wx API、基础库版本、首帧耗时（check / startup）；startup 会重载页面，若当前开发者工具版本重载后不重建模拟器，会返回 `restartUnsupported:true` 与恢复提示 |
 | `analyze` | 对最近一次运行做异常归因、聚类、修复建议与覆盖盲区 |
 | `report` | 单文件 HTML 报告 + JUnit XML |
-| `perf` | FPS / 堆内存：get / baseline / compare / frames / throttle |
+| `perf` | FPS / 堆内存：get / baseline / compare / frames / throttle / profile（CPU 采样：top 自耗时函数 + sourceMap 源码行，完整 .cpuprofile 落盘可进 Chrome DevTools） |
 | `ci` | 一条命令跑完整流水线，返回 `passed` / `exitCode` |
+| `export_minigametest` | 把 `run` 的 steps 生成官方 MiniGameTest test.js（云测真机执行）；表达式断言导出为 TODO 注释，返回 unmapped 清单 |
 
 ## 环境与故障
 
@@ -78,6 +84,9 @@
 | `assert` | `expr` `message` | 表达式必须为 true |
 | `state` | `expr`(可选) `as` | 读状态存入变量 |
 | `eval` | `expr` `as` | 执行表达式并存结果 |
+| `nodeFind` | `name` / `path` / `nodeType`、`class` `visible` `responsible` | 节点树查找；`as` 保存的变量带 `centerX/centerY`，给 `tap use` 用 |
+| `nodeTap` | `name` 或 `path`、`index` `force` `holdMs` | 按节点点击中心；`responsible=false` 默认拒绝 |
+| `assertNode` | `name` / `path` / `nodeType`、`minCount`(默认 1) `visible` `responsible` `message` | 断言节点存在/可见/可触达 |
 | `sleep` | `ms`(默认 500) | |
 
 所有步骤都支持 `as`（保存结果）。顶层参数：`captureOnFail`（默认 true）、`screencast`、`inlineKeyframes`。

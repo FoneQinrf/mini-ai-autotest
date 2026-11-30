@@ -3934,6 +3934,11 @@ var require_cdp = __commonJS({
           await this.send("Log.enable");
         } catch (e) {
         }
+        try {
+          await this.send("Page.bringToFront", {}, 3e3);
+          await this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, 3e3);
+        } catch (e) {
+        }
         await this.waitGameContext(contextTimeoutMs);
         return this;
       }
@@ -4046,6 +4051,9 @@ var require_cdp = __commonJS({
       }
       // ---------- 触摸注入（坐标均为页面 CSS 像素） ----------
       _point(x, y, id = 1) {
+        if (!isFinite(x) || !isFinite(y)) {
+          throw new Error("\u89E6\u63A7\u5750\u6807\u65E0\u6548\uFF08NaN\uFF09\uFF1A\u901A\u5E38\u7531\u89E6\u63A7\u504F\u79FB\u6821\u51C6\u5931\u8D25\u5BFC\u81F4\uFF0C\u53EF\u91CD\u65B0 wxgame_attach \u6821\u51C6");
+        }
         return { x, y, id, radiusX: 2, radiusY: 2, force: 1 };
       }
       // 多点触控：points 为 [{x,y,id?}]，同时按下，用于双指缩放/多指操作
@@ -6584,11 +6592,18 @@ var require_driver = __commonJS({
   let rect = null
   try { if (c.getBoundingClientRect) rect = c.getBoundingClientRect() } catch (e) {}
   const dpr = typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 0
+  const cssW = rect && Number(rect.width) > 0 ? Number(rect.width) : (Number(c.width) > 0 && dpr > 0 ? c.width / dpr : c.width)
+  const cssH = rect && Number(rect.height) > 0 ? Number(rect.height) : (Number(c.height) > 0 && dpr > 0 ? c.height / dpr : c.height)
+  let x = null, y = null
+  if (rect) {
+    x = rect.x != null ? Number(rect.x) : (rect.left != null ? Number(rect.left) : null)
+    y = rect.y != null ? Number(rect.y) : (rect.top != null ? Number(rect.top) : null)
+  }
   return JSON.stringify({
     ok: true,
-    gameW: c.width,
-    gameH: c.height,
-    rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+    gameW: cssW,
+    gameH: cssH,
+    rect: rect ? { x, y, width: Number(rect.width) || 0, height: Number(rect.height) || 0, origin: x != null && isFinite(x) && isFinite(y) } : null,
     dpr
   })
 })()`;
@@ -6692,7 +6707,7 @@ var require_driver = __commonJS({
         } catch (e) {
           raw = null;
         }
-        if (raw && raw.rect && mode !== "tap" && x === void 0 && y === void 0) {
+        if (raw && raw.rect && raw.rect.origin !== false && mode !== "tap" && x === void 0 && y === void 0) {
           this._offset = { x: raw.rect.x, y: raw.rect.y };
           this._calibration = {
             source: "rect",
@@ -6767,7 +6782,8 @@ var require_driver = __commonJS({
         } catch (e) {
           raw = null;
         }
-        const offset = this._offset || FALLBACK_OFFSET;
+        let offset = this._offset || FALLBACK_OFFSET;
+        if (!isFinite(offset.x) || !isFinite(offset.y)) offset = FALLBACK_OFFSET;
         this._layout = {
           gameW: raw && raw.gameW || 414,
           gameH: raw && raw.gameH || 736,
@@ -11507,7 +11523,89 @@ var require_perf = __commonJS({
         return { cpuThrottleRate: 1 };
       }
     }
-    module2.exports = { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle };
+    async function profileCpu(driver, { seconds = 5, topN = 10, resolver = null, saveFile = null } = {}) {
+      const cdp = driver.cdp;
+      await cdp.send("Profiler.enable", {}, 5e3);
+      try {
+        await cdp.send("Profiler.setSamplingInterval", { interval: 1e3 }, 5e3);
+      } catch (e) {
+      }
+      await cdp.send("Profiler.start", {}, 5e3);
+      await new Promise((r2) => setTimeout(r2, Math.max(1, seconds) * 1e3));
+      const r = await cdp.send("Profiler.stop", {}, 15e3);
+      const prof = r && r.profile;
+      if (!prof || !Array.isArray(prof.nodes) || !prof.samples || !prof.samples.length) {
+        return { ok: false, reason: "Profiler \u672A\u8FD4\u56DE\u91C7\u6837\u6570\u636E\uFF08\u5185\u6838\u53EF\u80FD\u4E0D\u652F\u6301 Profiler \u57DF\uFF09" };
+      }
+      const selfUs = /* @__PURE__ */ new Map();
+      const deltas = prof.timeDeltas || [];
+      let totalMs = 0;
+      for (let i = 0; i < prof.samples.length; i++) {
+        const dt = deltas[i] == null ? 0 : Math.min(deltas[i], 1e5);
+        totalMs += dt / 1e3;
+        const id = prof.samples[i];
+        selfUs.set(id, (selfUs.get(id) || 0) + dt / 1e3);
+      }
+      const nodesById = /* @__PURE__ */ new Map();
+      for (const n of prof.nodes) nodesById.set(n.id, n);
+      const BUCKETS = { "(idle)": "idleMs", "(program)": "programMs", "(garbage collector)": "gcMs" };
+      const bucketMs = {};
+      const ranked = [...selfUs.entries()].filter(([id]) => {
+        const cf = (nodesById.get(id) || {}).callFrame || {};
+        const fn = cf.functionName || "";
+        if (BUCKETS[fn]) {
+          bucketMs[BUCKETS[fn]] = round1((bucketMs[BUCKETS[fn]] || 0) + selfUs.get(id));
+          return false;
+        }
+        return true;
+      }).sort((a, b) => b[1] - a[1]).slice(0, Math.max(1, topN));
+      const top = [];
+      for (const [id, ms] of ranked) {
+        const n = nodesById.get(id);
+        const cf = n && n.callFrame || {};
+        const fn = cf.functionName || "(anonymous)";
+        const url = cf.url || "";
+        const entry = {
+          fn,
+          file: url || "<anonymous>",
+          line: (cf.lineNumber == null ? 0 : cf.lineNumber) + 1,
+          // callFrame 是 0 基
+          selfMs: round1(ms),
+          selfPct: totalMs > 0 ? Math.round(ms / totalMs * 1e3) / 10 : null
+        };
+        if (resolver && url) {
+          try {
+            const res = await resolver.resolveFrame({ url, line: cf.lineNumber || 0, column: cf.columnNumber || 0, functionName: fn });
+            if (res) {
+              entry.sourceFile = res.file;
+              entry.sourceLine = res.line;
+              entry.mapped = !!res.mapped;
+            }
+          } catch (e) {
+          }
+        }
+        top.push(entry);
+      }
+      const out = {
+        ok: true,
+        seconds: Math.max(1, seconds),
+        samples: prof.samples.length,
+        totalMs: round1(totalMs),
+        ...bucketMs,
+        top
+      };
+      if (saveFile) {
+        try {
+          fs.mkdirSync(path.dirname(saveFile), { recursive: true });
+          fs.writeFileSync(saveFile, JSON.stringify(prof));
+          out.profileFile = saveFile;
+          out.profileNote = "\u5B8C\u6574 .cpuprofile \u5DF2\u843D\u76D8\uFF0C\u53EF\u62D6\u8FDB Chrome DevTools Performance \u9762\u677F\u67E5\u770B\u706B\u7130\u56FE";
+        } catch (e) {
+        }
+      }
+      return out;
+    }
+    module2.exports = { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle, profileCpu };
   }
 });
 
@@ -11610,8 +11708,30 @@ var require_report = __commonJS({
         clusters,
         coverageGaps,
         perf: perf || null,
-        perfRegression
+        perfRegression,
+        // 官方大盘评测口径（微信云测）对齐的达标判定：数据缺项时给 null 不判定
+        standards: assessStandards(perf)
       };
+    }
+    function assessStandards(perf) {
+      if (!perf) return null;
+      const out = {
+        source: "\u5FAE\u4FE1\u4E91\u6D4B\u5927\u76D8\u8BC4\u6D4B\u6807\u51C6\uFF08\u5BF9\u9F50\uFF09",
+        criteria: []
+      };
+      if (typeof perf.fpsAvg === "number") {
+        out.criteria.push({ name: "\u5E73\u5747\u5E27\u7387", value: perf.fpsAvg, unit: "fps", pass: perf.fpsAvg >= 30, threshold: ">= 30" });
+      }
+      const heapGrowth = typeof perf.heapUsedMaxMB === "number" && typeof perf.heapUsedAvgMB === "number" && perf.heapUsedAvgMB > 0 ? Math.round((perf.heapUsedMaxMB - perf.heapUsedAvgMB) / perf.heapUsedAvgMB * 1e3) / 10 : null;
+      if (heapGrowth != null) {
+        out.criteria.push({ name: "\u5806\u5185\u5B58\u5CF0\u503C\u589E\u5E45", value: heapGrowth, unit: "%", pass: heapGrowth <= 30, threshold: "<= 30" });
+      }
+      if (typeof perf.coldStartMs === "number") {
+        out.criteria.push({ name: "\u51B7\u542F\u52A8\u9996\u5E27", value: perf.coldStartMs, unit: "ms", pass: perf.coldStartMs <= 5e3, threshold: "<= 5000" });
+      }
+      if (!out.criteria.length) return null;
+      out.allPass = out.criteria.every((c) => c.pass);
+      return out;
     }
     function fileToDataUri(file) {
       try {
@@ -14548,10 +14668,387 @@ var require_screencast = __commonJS({
   }
 });
 
+// lib/nodes.js
+var require_nodes = __commonJS({
+  "lib/nodes.js"(exports2, module2) {
+    var fs = require("fs");
+    var path = require("path");
+    var MAX_NODES = 4e3;
+    var MAX_DEPTH = 32;
+    function stamp(d = /* @__PURE__ */ new Date()) {
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    }
+    function parseMaybeJSON(raw) {
+      if (raw == null) return null;
+      if (typeof raw === "object") return raw;
+      try {
+        return JSON.parse(String(raw));
+      } catch (e) {
+        return null;
+      }
+    }
+    var ADAPTER_EXPR = `(() => {
+  const G = (typeof GameGlobal !== 'undefined') ? GameGlobal : null
+  if (!G) return JSON.stringify({ ok: false, reason: 'no GameGlobal' })
+  let budget = ${MAX_NODES}
+
+  // \u5F15\u64CE\u8BBE\u8BA1\u5750\u6807 \u2192 canvas CSS\uFF08\u6E38\u620F\u5750\u6807\uFF09\u7684\u7EDF\u4E00\u7F29\u653E\uFF1Acanvas CSS \u5BBD / \u5F15\u64CE\u53EF\u89C1\u533A\u5BBD
+  // \u5F15\u64CE\u81EA\u7BA1 DPR \u65F6\u8BBE\u8BA1\u7A7A\u95F4\u4E0E\u89E6\u63A7\u7A7A\u95F4\u4E0D\u540C\uFF08\u5982 Cocos 750 \u8BBE\u8BA1 \xD7 390 CSS\uFF09\uFF0C\u4E0D\u6362\u7B97\u70B9\u51FB\u4F1A\u504F\u4E00\u500D
+  const cssScaleOf = (designW) => {
+    try {
+      const c = (typeof canvas !== 'undefined' && canvas) || (G && G.canvas) || null
+      const r = c && c.getBoundingClientRect ? c.getBoundingClientRect() : null
+      const w = r && Number(r.width) > 0 ? Number(r.width) : ((typeof window !== 'undefined' && window.innerWidth) || 0)
+      if (designW > 0 && w > 0) return w / designW
+    } catch (e) {}
+    return 1
+  }
+
+  // \u901A\u7528\u7C7B\u578B\u63A8\u65AD\uFF1A\u4ECE\u7EC4\u4EF6/\u7C7B\u540D\u91CC\u6311\u51FA\u8BED\u4E49 type
+  const pickType = (names) => {
+    const s = (names || []).join(' ').toLowerCase()
+    if (/button/.test(s)) return 'button'
+    if (/scrollview|scroller/.test(s)) return 'scrollView'
+    if (/editbox|input|textfield/.test(s)) return 'editBox'
+    if (/toggle|checkbox/.test(s)) return 'toggle'
+    if (/label|text/.test(s)) return 'label'
+    if (/sprite|image|bitmap/.test(s)) return 'sprite'
+    return null
+  }
+
+  // Cocos Creator 2.x / 3.x\uFF1Acc.director.getScene() \u4E3A\u6839\uFF0CgetBoundingBoxToWorld \u53D6\u4E16\u754C\u77E9\u5F62
+  const cocosTree = () => {
+    if (typeof cc === 'undefined' || !cc.director || typeof cc.director.getScene !== 'function') return null
+    const scene = cc.director.getScene()
+    if (!scene) return null
+    const v3 = !!(cc.director.root || (cc.ENGINE_VERSION && String(cc.ENGINE_VERSION).charAt(0) === '3'))
+    let vs = 0
+    try { if (cc.view && cc.view.getVisibleSize) vs = cc.view.getVisibleSize().width || 0 } catch (e) {}
+    const s = cssScaleOf(vs)
+    const conv = (n, depth) => {
+      if (!n || budget <= 0 || depth > ${MAX_DEPTH}) return null
+      budget--
+      let rect = null
+      try {
+        if (v3 && n.getComponent) {
+          const ut = n.getComponent('cc.UITransform')
+          if (ut) {
+            if (typeof ut.getBoundingBoxToWorld === 'function') {
+              const b = ut.getBoundingBoxToWorld()
+              rect = [b.x * s, b.y * s, b.width * s, b.height * s]
+            } else if (n.getWorldPosition) {
+              const wp = n.getWorldPosition()
+              rect = [(wp.x - ut.contentSize.width / 2) * s, (wp.y - ut.contentSize.height / 2) * s, ut.contentSize.width * s, ut.contentSize.height * s]
+            }
+          }
+        } else if (typeof n.getBoundingBoxToWorld === 'function') {
+          const b = n.getBoundingBoxToWorld()
+          rect = [b.x * s, b.y * s, b.width * s, b.height * s]
+        }
+      } catch (e) {}
+      let comps = null
+      try { if (n.getComponents) comps = n.getComponents('*').map((c) => (c && c.name) || (c && c.constructor && c.constructor.name) || '') } catch (e) {}
+      const active = v3 ? (n.activeInHierarchy !== false) : (n.activeInHierarchy !== false)
+      return {
+        name: n.name || '',
+        class: v3 ? 'cc.Node' : 'cc.Node',
+        position: rect,
+        eventList: null,
+        responsible: active,
+        visible: active,
+        type: pickType(comps || [n.name]),
+        maskRect: null,
+        children: (n.children || []).map((c) => conv(c, depth + 1)).filter(Boolean)
+      }
+    }
+    return conv(scene, 0)
+  }
+
+  // Laya\uFF1ALaya.stage \u4E3A\u6839\uFF0CgetBounds + localToGlobal \u6362\u7B97\u4E16\u754C\u77E9\u5F62
+  const layaTree = () => {
+    if (typeof Laya === 'undefined' || !Laya.stage) return null
+    const s = cssScaleOf(Number(Laya.stage.width) || 0)
+    const rectOf = (o) => {
+      try {
+        if (typeof o.getBounds === 'function') {
+          const b = o.getBounds()
+          if (b && isFinite(b.width) && b.width > 0) {
+            let gx = b.x, gy = b.y
+            try {
+              if (typeof o.localToGlobal === 'function') {
+                const P = (Laya.Point) || (Laya.maths && Laya.maths.Point)
+                const p = o.localToGlobal(P ? new P(b.x, b.y) : { x: b.x, y: b.y })
+                if (p && isFinite(p.x)) { gx = p.x; gy = p.y }
+              }
+            } catch (e) {}
+            return [gx * s, gy * s, b.width * s, b.height * s]
+          }
+        }
+      } catch (e) {}
+      const w = Number(o.width) || 0, h = Number(o.height) || 0
+      return (w > 0 && h > 0) ? [(Number(o.x) || 0) * s, (Number(o.y) || 0) * s, w * s, h * s] : null
+    }
+    const conv = (o, depth) => {
+      if (!o || budget <= 0 || depth > ${MAX_DEPTH}) return null
+      budget--
+      const visible = o.visible !== false
+      const names = [o.name || '', o.constructor && o.constructor.name || '']
+      return {
+        name: o.name || '',
+        class: (o.constructor && o.constructor.name) || 'laya.Node',
+        position: rectOf(o),
+        eventList: null,
+        responsible: visible && o.mouseEnabled !== false,
+        visible,
+        type: pickType(names),
+        maskRect: null,
+        children: (o._childs || o.children || []).map((c) => conv(c, depth + 1)).filter(Boolean)
+      }
+    }
+    return conv(Laya.stage, 0)
+  }
+
+  // Egret\uFF1AMainContext.stage \u4E3A\u6839\uFF0ClocalToGlobal(0,0) \u53D6\u4E16\u754C\u5DE6\u4E0A\u89D2
+  const egretTree = () => {
+    if (typeof egret === 'undefined' || !egret.MainContext || !egret.MainContext.instance || !egret.MainContext.instance.stage) return null
+    const stage = egret.MainContext.instance.stage
+    const s = cssScaleOf(Number(stage.stageWidth) || 0)
+    const rectOf = (o) => {
+      try {
+        let gx = Number(o.x) || 0, gy = Number(o.y) || 0
+        if (typeof o.localToGlobal === 'function') {
+          const p = o.localToGlobal(0, 0)
+          if (p && isFinite(p.x)) { gx = p.x; gy = p.y }
+        }
+        const w = Number(o.width) || 0, h = Number(o.height) || 0
+        return (w > 0 && h > 0) ? [(gx - (Number(o.anchorOffsetX) || 0)) * s, (gy - (Number(o.anchorOffsetY) || 0)) * s, w * s, h * s] : null
+      } catch (e) { return null }
+    }
+    const conv = (o, depth) => {
+      if (!o || budget <= 0 || depth > ${MAX_DEPTH}) return null
+      budget--
+      const visible = o.visible !== false
+      const names = [o.name || '', o.constructor && o.constructor.name || '']
+      const children = []
+      try {
+        const n = typeof o.numChildren === 'number' ? o.numChildren : 0
+        for (let i = 0; i < n && budget > 0; i++) {
+          const c = o.getChildAt ? o.getChildAt(i) : null
+          if (c) children.push(conv(c, depth + 1))
+        }
+      } catch (e) {}
+      return {
+        name: o.name || '',
+        class: (o.constructor && o.constructor.name) || 'egret.DisplayObject',
+        position: rectOf(o),
+        eventList: null,
+        responsible: visible && o.touchEnabled !== false,
+        visible,
+        type: pickType(names),
+        maskRect: null,
+        children: children.filter(Boolean)
+      }
+    }
+    return conv(stage, 0)
+  }
+
+  let engine = null, tree = null
+  if (typeof cc !== 'undefined' && cc && cc.director) { engine = 'cocos'; tree = cocosTree() }
+  if (!tree && typeof Laya !== 'undefined' && Laya && Laya.stage) { engine = 'laya'; tree = layaTree() }
+  if (!tree && typeof egret !== 'undefined' && egret && egret.MainContext) { engine = 'egret'; tree = egretTree() }
+  if (!tree) return JSON.stringify({ ok: false, reason: '\u672A\u8BC6\u522B\u5230 Cocos / Laya / Egret \u5F15\u64CE\uFF0C\u65E0\u6CD5\u751F\u6210\u8282\u70B9\u6811' })
+  if (engine) {
+    G.__autoTestNodeAdapter = { engine, at: Date.now(), nodes: ${MAX_NODES} - budget }
+  }
+  return JSON.stringify({ ok: true, engine, tree, nodes: ${MAX_NODES} - budget })
+})()`;
+    var READ_TREE_EXPR = `(() => {
+  const G = (typeof GameGlobal !== 'undefined') ? GameGlobal : null
+  if (!G) return JSON.stringify({ ok: false, reason: 'no GameGlobal' })
+  const call = (fn) => {
+    try {
+      const r = fn.call(G.engineTest)
+      return (typeof r === 'string') ? JSON.parse(r) : r
+    } catch (e) { return null }
+  }
+  if (G.engineTest && typeof G.engineTest.getSceneTree === 'function') {
+    const tree = call(G.engineTest.getSceneTree)
+    if (tree) return JSON.stringify({ ok: true, source: 'engine', engine: (G.engineTest && G.engineTest.name) || 'engineTest', tree })
+  }
+  return JSON.stringify({ ok: false, reason: 'engineTest \u672A\u63D0\u4F9B getSceneTree' })
+})()`;
+    async function fetchTree(driver, { inject = true } = {}) {
+      let raw = parseMaybeJSON(await driver.eval(READ_TREE_EXPR));
+      if (raw && raw.ok && raw.tree) {
+        return { available: true, source: "engine", engine: raw.engine || "engineTest", tree: raw.tree };
+      }
+      if (!inject) return { available: false, source: null, engine: detectEngineFrom(raw), tree: null };
+      const injected = parseMaybeJSON(await driver.eval(ADAPTER_EXPR));
+      if (injected && injected.ok && injected.tree) {
+        return { available: true, source: "injected-" + injected.engine, engine: injected.engine, tree: injected.tree };
+      }
+      return {
+        available: false,
+        source: null,
+        engine: null,
+        tree: null,
+        reason: injected && injected.reason || "\u5F15\u64CE\u672A\u63D0\u4F9B engineTest \u4E14\u65E0\u6CD5\u6CE8\u5165\u9002\u914D\u5668"
+      };
+    }
+    function detectEngineFrom(raw) {
+      return null;
+    }
+    function flatten(tree, { includeInvisible = true } = {}) {
+      const out = [];
+      const walk = (n, prefix, depth) => {
+        if (!n) return;
+        const path2 = prefix ? prefix + "/" + (n.name || "*") : n.name || "root";
+        const rec = {
+          path: path2,
+          name: n.name || "",
+          class: n.class || "",
+          type: n.type || null,
+          visible: !!n.visible,
+          responsible: !!n.responsible,
+          position: n.position || null,
+          depth
+        };
+        const pos = rec.position;
+        if (Array.isArray(pos) && pos.length >= 4 && isFinite(pos[0])) {
+          rec.x = pos[0];
+          rec.y = pos[1];
+          rec.w = pos[2];
+          rec.h = pos[3];
+          rec.centerX = Math.round((pos[0] + pos[2] / 2) * 10) / 10;
+          rec.centerY = Math.round((pos[1] + pos[3] / 2) * 10) / 10;
+        }
+        if (includeInvisible || rec.visible) out.push(rec);
+        const children = n.children || [];
+        for (let i = 0; i < children.length; i++) walk(children[i], path2, depth + 1);
+      };
+      walk(tree, "", 0);
+      const seen = /* @__PURE__ */ new Map();
+      for (const r of out) {
+        const c = seen.get(r.path) || 0;
+        seen.set(r.path, c + 1);
+        if (c > 0) r.path = r.path + "#" + c;
+      }
+      return out;
+    }
+    function findNodes(flat, filter = {}) {
+      const limit = filter.limit || 20;
+      let nameRe = null;
+      if (filter.name) {
+        const s = String(filter.name);
+        nameRe = s.startsWith("/") && s.length > 1 ? new RegExp(s.slice(1, s.lastIndexOf("/")), s.endsWith("/i") ? "i" : "") : null;
+      }
+      const matches = [];
+      for (const n of flat) {
+        if (filter.name != null) {
+          const s = String(filter.name);
+          const hit = nameRe ? nameRe.test(n.name || "") : (n.name || "").includes(s);
+          if (!hit) continue;
+        }
+        if (filter.type != null && (n.type || "") !== String(filter.type)) continue;
+        if (filter.class != null && !String(n.class).includes(String(filter.class))) continue;
+        if (filter.visible === true && !n.visible) continue;
+        if (filter.visible === false && n.visible) continue;
+        if (filter.responsible === true && !n.responsible) continue;
+        if (filter.responsible === false && n.responsible) continue;
+        const m = { ...n };
+        delete m.depth;
+        delete m.position;
+        matches.push(m);
+        if (matches.length >= limit) break;
+      }
+      return { count: matches.length, truncated: matches.length >= limit, matches };
+    }
+    function hitTest(flat, x, y) {
+      const contains = (n) => n.x !== void 0 && x >= n.x && x <= n.x + n.w && y >= n.y && y <= n.y + n.h;
+      const covering = flat.filter(contains).sort((a, b) => b.depth - a.depth);
+      const target = covering.find((n) => n.responsible);
+      return {
+        point: { x, y },
+        hit: !!target,
+        node: target ? compactNode(target) : null,
+        // 覆盖该点但不可触达的节点（被更上层拦截或自身无响应）
+        blocking: covering.filter((n) => !n.responsible).slice(0, 3).map(compactNode)
+      };
+    }
+    function compactNode(n) {
+      return {
+        path: n.path,
+        name: n.name,
+        type: n.type || null,
+        class: n.class,
+        visible: n.visible,
+        responsible: n.responsible,
+        rect: n.x !== void 0 ? [n.x, n.y, n.w, n.h] : null,
+        center: n.centerX !== void 0 ? { x: n.centerX, y: n.centerY } : null
+      };
+    }
+    function tapTarget(node) {
+      if (node.centerX === void 0) throw new Error("\u8282\u70B9 " + node.path + " \u6CA1\u6709\u53EF\u7528\u5750\u6807\uFF08position \u7F3A\u5931\uFF09");
+      return { x: node.centerX, y: node.centerY };
+    }
+    function pruneTree(tree, depth = 3) {
+      if (!tree || depth < 0) return null;
+      const conv = (n, d) => {
+        if (!n) return null;
+        const children = n.children || [];
+        const out = {
+          name: n.name || "",
+          type: n.type || null,
+          visible: !!n.visible,
+          responsible: !!n.responsible
+        };
+        if (Array.isArray(n.position)) out.position = n.position;
+        if (d >= depth) out.childCount = children.length;
+        else if (children.length) out.children = children.map((c) => conv(c, d + 1)).filter(Boolean);
+        return out;
+      };
+      return conv(tree, 0);
+    }
+    function saveTree(driver, meta, tree) {
+      try {
+        const dir = path.join(driver.artifactsDir, "nodes");
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, "tree-" + stamp() + ".json");
+        fs.writeFileSync(file, JSON.stringify({ ...meta, tree }, null, 2));
+        return file;
+      } catch (e) {
+        return null;
+      }
+    }
+    function treeStats(flat) {
+      return {
+        nodeCount: flat.length,
+        visibleCount: flat.filter((n) => n.visible).length,
+        responsibleCount: flat.filter((n) => n.responsible).length,
+        withPosition: flat.filter((n) => n.x !== void 0).length
+      };
+    }
+    module2.exports = {
+      fetchTree,
+      flatten,
+      findNodes,
+      hitTest,
+      compactNode,
+      tapTarget,
+      pruneTree,
+      saveTree,
+      treeStats,
+      stamp
+    };
+  }
+});
+
 // lib/run.js
 var require_run = __commonJS({
   "lib/run.js"(exports2, module2) {
     var fs = require("fs");
+    var nodes = require_nodes();
     function stamp(d = /* @__PURE__ */ new Date()) {
       const p = (n) => String(n).padStart(2, "0");
       return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
@@ -14658,6 +15155,74 @@ var require_run = __commonJS({
           return { value: await driver.state(step.expr) };
         case "eval":
           return { value: await driver.eval(step.expr) };
+        // 节点树步骤：nodeFind 保存的变量带 centerX/centerY，可直接被 tap {use:"变量名"} 引用
+        case "nodeFind": {
+          if (!step.name && !step.path && !step.nodeType) throw new Error("nodeFind \u9700\u8981 name / path / nodeType \u4E4B\u4E00");
+          const meta = await nodes.fetchTree(driver);
+          if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || ""));
+          const flat = nodes.flatten(meta.tree);
+          let picked = [];
+          if (step.path) {
+            const exact = flat.filter((n) => n.path === step.path || n.path.replace(/#\d+$/, "") === step.path.replace(/#\d+$/, ""));
+            picked = exact;
+          } else {
+            picked = nodes.findNodes(flat, { name: step.name, type: step.nodeType, class: step.class, visible: step.visible, responsible: step.responsible, limit: 50 }).matches;
+          }
+          if (!picked.length) throw new Error("\u8282\u70B9\u672A\u627E\u5230: " + (step.path || step.name || step.nodeType));
+          const first = picked[0];
+          return {
+            count: picked.length,
+            source: meta.source,
+            centerX: first.centerX,
+            centerY: first.centerY,
+            x: first.x,
+            y: first.y,
+            matches: picked
+          };
+        }
+        case "nodeTap": {
+          if (!step.name && !step.path) throw new Error("nodeTap \u9700\u8981 name \u6216 path");
+          const meta = await nodes.fetchTree(driver);
+          if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || ""));
+          const flat = nodes.flatten(meta.tree);
+          let picked = [];
+          if (step.path) {
+            picked = flat.filter((n) => n.path === step.path || n.path.replace(/#\d+$/, "") === step.path.replace(/#\d+$/, ""));
+          } else {
+            picked = nodes.findNodes(flat, { name: step.name, limit: 50 }).matches;
+          }
+          if (!picked.length) throw new Error("\u8282\u70B9\u672A\u627E\u5230: " + (step.path || step.name));
+          if (picked.length > 1 && step.index == null) throw new Error("\u5339\u914D\u5230 " + picked.length + " \u4E2A\u8282\u70B9\uFF0C\u4F20 index \u6307\u5B9A\uFF1A" + picked.slice(0, 3).map((m) => m.path).join(" | "));
+          const node = picked[step.index || 0];
+          if (node.responsible === false && step.force !== true) {
+            throw new Error("\u8282\u70B9 " + node.path + " \u4E8B\u4EF6\u4E0D\u53EF\u89E6\u8FBE\uFF08\u88AB\u906E\u6321/\u4E0D\u53EF\u89C1\uFF09\uFF0C\u9884\u6D4B\u70B9\u51FB\u4E0D\u751F\u6548\uFF1Bforce:true \u53EF\u5F3A\u5236");
+          }
+          const target = nodes.tapTarget(node);
+          await driver.tapGame(target.x, target.y, { holdMs: step.holdMs });
+          return { x: target.x, y: target.y, node: nodes.compactNode(node) };
+        }
+        case "assertNode": {
+          if (!step.name && !step.path && !step.nodeType) throw new Error("assertNode \u9700\u8981 name / path / nodeType \u4E4B\u4E00");
+          const meta = await nodes.fetchTree(driver);
+          if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || ""));
+          const flat = nodes.flatten(meta.tree);
+          let matches;
+          if (step.path) {
+            matches = flat.filter((n) => n.path === step.path || n.path.replace(/#\d+$/, "") === step.path.replace(/#\d+$/, ""));
+          } else {
+            matches = nodes.findNodes(flat, { name: step.name, type: step.nodeType, class: step.class, limit: 50 }).matches;
+          }
+          const minCount = step.minCount == null ? 1 : step.minCount;
+          if (matches.length < minCount) {
+            const err = new Error("\u8282\u70B9\u65AD\u8A00\u5931\u8D25: " + (step.message || step.path || step.name || step.nodeType) + "\uFF08\u671F\u671B\u81F3\u5C11 " + minCount + " \u4E2A\uFF0C\u5B9E\u9645 " + matches.length + "\uFF09");
+            err.state = null;
+            throw err;
+          }
+          const first = matches[0];
+          if (step.visible === true && !first.visible) throw new Error("\u8282\u70B9\u65AD\u8A00\u5931\u8D25: " + (step.message || first.path) + "\uFF08\u8282\u70B9\u4E0D\u53EF\u89C1\uFF09");
+          if (step.responsible === true && !first.responsible) throw new Error("\u8282\u70B9\u65AD\u8A00\u5931\u8D25: " + (step.message || first.path) + "\uFF08\u8282\u70B9\u4E0D\u53EF\u89E6\u8FBE\uFF0C\u53EF\u80FD\u88AB\u906E\u6321\uFF09");
+          return { count: matches.length, node: nodes.compactNode(first) };
+        }
         case "sleep":
           await sleep(step.ms || 500);
           return { ms: step.ms || 500 };
@@ -14676,6 +15241,10 @@ var require_run = __commonJS({
       if (step.type === "findImage") {
         const { grid, ...rest } = value;
         return rest;
+      }
+      if (step.type === "nodeFind") {
+        const { matches, ...rest } = value;
+        return { ...rest, first: matches && matches[0] ? nodes.compactNode(matches[0]) : null };
       }
       return value;
     }
@@ -14909,6 +15478,344 @@ var require_frame_stats = __commonJS({
   }
 });
 
+// lib/record.js
+var require_record = __commonJS({
+  "lib/record.js"(exports2, module2) {
+    var fs = require("fs");
+    var path = require("path");
+    function stamp(d = /* @__PURE__ */ new Date()) {
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    }
+    function parseMaybeJSON(raw) {
+      if (raw == null) return null;
+      if (typeof raw === "object") return raw;
+      try {
+        return JSON.parse(String(raw));
+      } catch (e) {
+        return null;
+      }
+    }
+    var INSTALL_EXPR = `(() => {
+  const G = (typeof GameGlobal !== 'undefined') ? GameGlobal : null
+  if (!G) return JSON.stringify({ ok: false, reason: 'no GameGlobal' })
+  const R = G.__autoTestRecorder || (G.__autoTestRecorder = { installed: false, events: [], startedAt: 0 })
+  if (!R.installed) {
+    R.installed = true
+    R.events = []
+    R.startedAt = Date.now()
+    const push = (type, e) => {
+      const t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0])
+      if (!t) return
+      R.events.push({ t: Date.now(), type, x: t.clientX, y: t.clientY })
+      if (R.events.length > 6000) R.events.splice(0, 3000) // \u9632\u957F\u5F55\u5236\u6491\u7206\u5185\u5B58
+    }
+    try {
+      if (typeof wx === 'undefined' || !wx.onTouchStart) return JSON.stringify({ ok: false, reason: 'no wx touch API' })
+      wx.onTouchStart((e) => push('start', e))
+      wx.onTouchMove((e) => push('move', e))
+      wx.onTouchEnd((e) => push('end', e))
+      if (wx.onTouchCancel) wx.onTouchCancel((e) => push('cancel', e))
+    } catch (e) {
+      return JSON.stringify({ ok: false, reason: String(e && e.message) })
+    }
+  }
+  return JSON.stringify({ ok: true, installed: true, events: R.events.length, startedAt: R.startedAt })
+})()`;
+    var READ_EXPR = `(() => {
+  const G = (typeof GameGlobal !== 'undefined') ? GameGlobal : null
+  const R = G && G.__autoTestRecorder
+  if (!R) return JSON.stringify({ ok: false, reason: '\u672A\u5F00\u59CB\u5F55\u5236' })
+  const probe = (G && G.__autoTestProbe) || null
+  return JSON.stringify({
+    ok: true,
+    events: R.events,
+    startedAt: R.startedAt,
+    probeTouch: (probe && probe.touches && probe.touches.length) ? probe.touches[probe.touches.length - 1] : null
+  })
+})()`;
+    var CLEAR_EXPR = `(() => {
+  const G = (typeof GameGlobal !== 'undefined') ? GameGlobal : null
+  const R = G && G.__autoTestRecorder
+  if (R) { R.events = []; R.startedAt = 0; R.installed = false }
+  return JSON.stringify({ ok: true })
+})()`;
+    var RESET_EVENTS_EXPR = `(() => {
+  const G = (typeof GameGlobal !== 'undefined') ? GameGlobal : null
+  const R = G && G.__autoTestRecorder
+  if (R) { R.events = []; R.startedAt = Date.now() }
+  return JSON.stringify({ ok: true })
+})()`;
+    async function evalJSON(driver, expr) {
+      return parseMaybeJSON(await driver.eval(expr));
+    }
+    async function calibrateTransform(driver, L) {
+      const g1 = { x: Math.round(L.gameW * 0.3), y: Math.round(L.gameH * 0.3) };
+      const g2 = { x: Math.round(L.gameW * 0.7), y: Math.round(L.gameH * 0.7) };
+      const readProbe = async () => {
+        const r = await evalJSON(driver, READ_EXPR);
+        return r && r.probeTouch ? r.probeTouch : null;
+      };
+      await driver.tapGame(g1.x, g1.y).catch(() => null);
+      await new Promise((r) => setTimeout(r, 250));
+      const c1 = await readProbe();
+      await driver.tapGame(g2.x, g2.y).catch(() => null);
+      await new Promise((r) => setTimeout(r, 250));
+      const c2 = await readProbe();
+      if (!c1 || !c2 || !isFinite(c1.x) || !isFinite(c2.x) || g1.x === g2.x || c1.x === c2.x || c1.y === c2.y) {
+        return { calibrated: false };
+      }
+      const sx = (g2.x - g1.x) / (c2.x - c1.x);
+      const sy = (g2.y - g1.y) / (c2.y - c1.y);
+      return {
+        calibrated: true,
+        sx,
+        sy,
+        ox: g1.x - sx * c1.x,
+        oy: g1.y - sy * c1.y,
+        probes: [c1, c2],
+        anchors: [g1, g2]
+      };
+    }
+    function applyTransform(tr, x, y) {
+      if (!tr || !tr.calibrated || !isFinite(x) || !isFinite(y)) return { x, y };
+      return {
+        x: Math.round(tr.sx * x + tr.ox),
+        y: Math.round(tr.sy * y + tr.oy)
+      };
+    }
+    function classifyActions(events, tr) {
+      const actions = [];
+      let cur = null;
+      for (const e of events || []) {
+        if (e.type === "start") {
+          cur = { t0: e.t, x0: e.x, y0: e.y, lastX: e.x, lastY: e.y, moved: 0 };
+        } else if (e.type === "move" && cur) {
+          cur.moved = Math.max(cur.moved, Math.hypot(e.x - cur.x0, e.y - cur.y0));
+          cur.lastX = e.x;
+          cur.lastY = e.y;
+        } else if ((e.type === "end" || e.type === "cancel") && cur) {
+          const dt = e.t - cur.t0;
+          const from = applyTransform(tr, cur.x0, cur.y0);
+          if (cur.moved > 12) {
+            const to = applyTransform(tr, cur.lastX, cur.lastY);
+            actions.push({ type: "drag", fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, t: cur.t0 });
+          } else if (dt >= 500 && e.type === "end") {
+            actions.push({ type: "longPress", x: from.x, y: from.y, holdMs: Math.min(3e3, dt), t: cur.t0 });
+          } else if (e.type === "end") {
+            actions.push({ type: "tap", x: from.x, y: from.y, t: cur.t0 });
+          }
+          cur = null;
+        }
+      }
+      actions.forEach((a, i) => {
+        a.i = i;
+      });
+      return actions;
+    }
+    async function startRecord(driver, { calibrate = true } = {}) {
+      const installed = await evalJSON(driver, INSTALL_EXPR);
+      if (!installed || !installed.ok) {
+        return { ok: false, reason: installed && installed.reason || "\u5B89\u88C5\u8BB0\u5F55\u5668\u5931\u8D25" };
+      }
+      let tr = { calibrated: false };
+      if (calibrate) {
+        const L = await driver.layout({ refresh: true });
+        tr = await calibrateTransform(driver, L);
+      }
+      await evalJSON(driver, RESET_EVENTS_EXPR);
+      return {
+        ok: true,
+        recording: true,
+        calibration: tr.calibrated ? { calibrated: true, sx: Math.round(tr.sx * 1e3) / 1e3, sy: Math.round(tr.sy * 1e3) / 1e3, ox: Math.round(tr.ox), oy: Math.round(tr.oy) } : { calibrated: false, note: "\u53CC\u70B9\u6821\u51C6\u672A\u6210\u529F\uFF08\u63A2\u9488\u65E0\u56DE\u4F20\uFF09\uFF0C\u56DE\u653E\u5750\u6807\u53EF\u80FD\u504F\u79FB" },
+        hint: '\u73B0\u5728\u5728\u6A21\u62DF\u5668\u91CC\u4EBA\u5DE5\u64CD\u4F5C\uFF1B\u5B8C\u6210\u540E wxgame_record {action:"stop"} \u5BFC\u51FA\uFF08\u5355 case \u5EFA\u8BAE 60 \u6B65\u5185\uFF0C\u4E0E\u5B98\u65B9\u5F55\u5236\u63D2\u4EF6\u4E00\u81F4\uFF09'
+      };
+    }
+    async function statusRecord(driver) {
+      const r = await evalJSON(driver, READ_EXPR);
+      if (!r || !r.ok) return { recording: false };
+      return { recording: true, events: r.events.length, startedAt: r.startedAt };
+    }
+    async function stopRecord(driver) {
+      const r = await evalJSON(driver, READ_EXPR);
+      if (!r || !r.ok) return { ok: false, reason: "\u672A\u5728\u5F55\u5236\u72B6\u6001" };
+      const rec = r.events || [];
+      const tr = driver.__recordTransform || null;
+      const actions = classifyActions(rec, tr);
+      const file = path.join(driver.artifactsDir, "traces", "record-" + stamp() + ".json");
+      const data = {
+        kind: "record",
+        at: (/* @__PURE__ */ new Date()).toISOString(),
+        events: rec.length,
+        durationMs: rec.length ? rec[rec.length - 1].t - rec[0].t : 0,
+        calibration: tr || { calibrated: false },
+        actions
+      };
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(data, null, 2));
+      } catch (e) {
+        return { ok: false, reason: "\u5199\u5165\u5931\u8D25: " + e.message };
+      }
+      await evalJSON(driver, CLEAR_EXPR);
+      driver.__recordTransform = null;
+      return {
+        ok: true,
+        actions: actions.length,
+        events: rec.length,
+        durationMs: data.durationMs,
+        calibrated: !!(tr && tr.calibrated),
+        file,
+        preview: actions.slice(0, 10),
+        hint: actions.length ? '\u7528 wxgame_replay {file:"' + path.relative(driver.artifactsDir, file) + '"} \u56DE\u653E\uFF1B\u56DE\u653E\u524D\u53EF\u52A0 wxgame_trace \u6355\u6349\u5F02\u5E38' : "\u5F55\u5230\u4E86 0 \u4E2A\u5B8C\u6574\u624B\u52BF\uFF08\u53EA\u6709 move \u6CA1\u6709\u6210\u5BF9 start/end\uFF09"
+      };
+    }
+    async function start2(driver, opts) {
+      const res = await startRecord(driver, opts);
+      if (res.ok && res.calibration && res.calibration.calibrated) {
+        const c = res.calibration;
+        driver.__recordTransform = { calibrated: true, sx: c.sx, sy: c.sy, ox: c.ox, oy: c.oy };
+      } else {
+        driver.__recordTransform = null;
+      }
+      return res;
+    }
+    async function stop(driver) {
+      return stopRecord(driver);
+    }
+    module2.exports = { start: start2, stop, statusRecord, classifyActions, stamp };
+  }
+});
+
+// lib/export-test.js
+var require_export_test = __commonJS({
+  "lib/export-test.js"(exports2, module2) {
+    var fs = require("fs");
+    var path = require("path");
+    function stamp(d = /* @__PURE__ */ new Date()) {
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    }
+    function jsStr(s) {
+      return JSON.stringify(String(s));
+    }
+    function num(n) {
+      return isFinite(n) ? String(Math.round(n * 100) / 100) : "0";
+    }
+    function stepToCode(step, i) {
+      const label = `await c.setLabel("s${i}_${step.type}")`;
+      switch (step.type) {
+        case "findImage": {
+          const lines = [];
+          if (step.template) {
+            const v = step.as || "tpl" + i;
+            lines.push(`let ${v} = await c.findImg(${jsStr(step.template)})`);
+            lines.push(`c.assertImgSelector(${v}, ${jsStr(step.message || "findImage " + v)})`);
+          } else {
+            lines.push(`// findImage\uFF08clip \u622A\u53D6\u6A21\u677F\uFF09\u65E0\u6CD5\u76F4\u63A5\u5BFC\u51FA\uFF1A\u5148\u7528\u622A\u56FE\u4FDD\u5B58\u6A21\u677F\uFF0C\u518D c.findImg("<\u6A21\u677F\u76F8\u5BF9\u8DEF\u5F84>")`);
+          }
+          return lines.join("\n");
+        }
+        case "tap": {
+          if (step.use) {
+            return `${label}
+await ${step.use}.tap() // \u5F15\u7528\u4E0A\u4E00\u6B65 findImage/nodeFind \u4FDD\u5B58\u7684\u53D8\u91CF`;
+          }
+          return `${label}
+await c.tap(${num(step.x)}, ${num(step.y)}, false) // false = \u7EDD\u5BF9\u5750\u6807\uFF08\u6E38\u620F\u5750\u6807\u7CFB\uFF09`;
+        }
+        case "longPress":
+          return `${label}
+// longPress \u5B98\u65B9 JS API \u65E0\u957F\u6309\uFF1A\u4EE5\u70B9\u51FB\u8FD1\u4F3C\uFF0C\u9700\u957F\u6309\u8BED\u4E49\u65F6\u6539\u7528\u8282\u70B9\u6309\u538B\u6216\u8865\u5145\u81EA\u5B9A\u4E49\u5B9E\u73B0
+await c.tap(${num(step.x)}, ${num(step.y)}, false)`;
+        case "drag":
+          return `${label}
+await c.swipe(${num(step.fromX)}, ${num(step.fromY)}, ${num(step.toX)}, ${num(step.toY)}, false)`;
+        case "nodeFind": {
+          if (!step.path) {
+            return `// nodeFind\uFF08\u6309 name/type \u67E5\u627E\uFF09\u65E0\u6CD5\u76F4\u63A5\u5BFC\u51FA\uFF1A\u5728\u5F00\u53D1\u8005\u5DE5\u5177 Game Inspector \u91CC\u9009\u4E2D\u8BE5\u8282\u70B9\uFF0C\u628A Path \u586B\u5230 findPath`;
+          }
+          const v = step.as || "ns" + i;
+          return `${label}
+let ${v} = await c.findPath(${jsStr(step.path)})`;
+        }
+        case "nodeTap": {
+          if (!step.path) {
+            return `// nodeTap\uFF08\u6309 name \u67E5\u627E\uFF09\u65E0\u6CD5\u76F4\u63A5\u5BFC\u51FA\uFF1A\u6362\u6210 path \u5F62\u5F0F\uFF08Game Inspector \u9009\u4E2D\u8282\u70B9\u590D\u5236 Path\uFF09`;
+          }
+          return `${label}
+let ns${i} = await c.findPath(${jsStr(step.path)})
+await ns${i}.tap()`;
+        }
+        case "assertNode": {
+          if (!step.path) {
+            return `// assertNode\uFF08\u6309 name/type \u65AD\u8A00\uFF09\u65E0\u6CD5\u76F4\u63A5\u5BFC\u51FA\uFF1A\u6362\u6210 path \u5F62\u5F0F\u540E\u7528 assertNodeSelector`;
+          }
+          return `let ns${i} = await c.findPath(${jsStr(step.path)})
+c.assertNodeSelector(ns${i}, ${jsStr(step.message || step.path)})`;
+        }
+        case "waitFor":
+          return `// waitFor\uFF08\u8868\u8FBE\u5F0F\u7B49\u5F85\uFF09\u65E0\u6CD5\u76F4\u63A5\u5BFC\u51FA\uFF1A\u6539\u7528 c.waitForNode("<nodePath>", 1000, 5)\uFF0C\u6216\u4FDD\u7559\u56FA\u5B9A\u7B49\u5F85
+await c.sleep(${step.timeoutMs || 5e3})`;
+        case "assert":
+          return `// assert\uFF08\u8868\u8FBE\u5F0F\u65AD\u8A00\uFF09\u65E0\u6CD5\u76F4\u63A5\u5BFC\u51FA\uFF1A\u6539\u7528 c.assertNodeSelector(ns, ${jsStr(step.message || step.expr)})\uFF0C\u6216\u8F6C\u6210\u8282\u70B9\u5B58\u5728\u6027\u68C0\u67E5`;
+        case "state":
+        case "eval":
+          return `// ${step.type}\uFF1A\u4E91\u6D4B\u8FD0\u884C\u73AF\u5883\u91CC\u6CA1\u6709\u6C42\u503C\u901A\u9053\uFF0C\u672C\u6B65\u53EA\u505A\u6CE8\u91CA\u4FDD\u7559`;
+        case "sleep":
+          return `await c.sleep(${step.ms || 500})`;
+        default:
+          return null;
+      }
+    }
+    function exportMinigametest(steps, { title = "exported case" } = {}) {
+      const list = Array.isArray(steps) ? steps : [];
+      const body = [];
+      const unmapped = [];
+      list.forEach((step, i) => {
+        const code2 = stepToCode(step, i);
+        if (code2 == null) {
+          unmapped.push({ i, type: step.type });
+          body.push(`// \u6B65\u9AA4 #${i}\uFF08${step.type}\uFF09\u65E0\u5BF9\u5E94\u5B98\u65B9 API\uFF0C\u5DF2\u8DF3\u8FC7`);
+          return;
+        }
+        body.push(`// #${i} ${step.type}`);
+        body.push(code2);
+      });
+      const code = `// \u7531 wechat-minigame-autotest \u5BFC\u51FA\uFF1A${title}
+// \u751F\u6210\u65F6\u95F4\uFF1A${(/* @__PURE__ */ new Date()).toISOString()}
+// \u7528\u6CD5\uFF1A
+//   1. path/to/cli auto --project <\u5C0F\u6E38\u620F\u5DE5\u7A0B> --auto-port 9421
+//   2. node test.js -t ide -p 9421
+// \u6216\u4E0A\u4F20\u5230\u5FAE\u4FE1\u5F00\u53D1\u8005\u5DE5\u5177\u300C\u4E91\u6D4B\u8BD5\u670D\u52A1 \u2192 \u81EA\u5B9A\u4E49\u6D4B\u8BD5\u300D\u5728\u771F\u673A\u4E0A\u6267\u884C
+// \u4F9D\u8D56\u5B98\u65B9\u6D4B\u8BD5\u6846\u67B6 mini_game_test\uFF08\u8BE6\u89C1\u6587\u6863 minigame-testtool/api/javascript\uFF09
+const mini_game_test = require("mini_game_test")
+const BaseCase = mini_game_test.BaseCase
+const logger = mini_game_test.logger
+
+class Test extends BaseCase {
+  async run(c) {
+    logger.info("start")
+${body.map((l) => l.split("\n").map((x) => "    " + x).join("\n")).join("\n")}
+    logger.info("end")
+  }
+}
+
+const t = new Test()
+t.start()
+`;
+      return { code, unmapped, steps: list.length, mapped: list.length - unmapped.length };
+    }
+    function saveExport(driver, code, meta, name) {
+      const file = path.join(driver.artifactsDir, "exports", name || "minigametest-" + stamp() + ".js");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, code);
+      return { file, ...meta };
+    }
+    module2.exports = { exportMinigametest, saveExport, stamp };
+  }
+});
+
 // lib/prompts.js
 var require_prompts = __commonJS({
   "lib/prompts.js"(exports2, module2) {
@@ -14995,7 +15902,7 @@ var require_server = __commonJS({
     var { CoverageCollector } = require_coverage();
     var { runExplore, replayActions } = require_explore();
     var { writeReport, analyzeRun } = require_report();
-    var { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle } = require_perf();
+    var { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle, profileCpu } = require_perf();
     var { analyzeImage } = require_vision();
     var { runSession } = require_pipeline();
     var { diffPng } = require_diff();
@@ -15011,9 +15918,12 @@ var require_server = __commonJS({
     var inject = require_inject();
     var { runSteps } = require_run();
     var { measureFrames } = require_frame_stats();
+    var nodes = require_nodes();
+    var record = require_record();
+    var { exportMinigametest, saveExport } = require_export_test();
     var PROMPTS = require_prompts();
     var SERVER_NAME = "wechat-minigame-autotest";
-    var SERVER_VERSION = "2.1.0";
+    var SERVER_VERSION = "2.2.0";
     var TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname;
     var driver = null;
     var tracer = null;
@@ -15167,6 +16077,28 @@ var require_server = __commonJS({
     }
     function jsonText(obj) {
       return { type: "text", text: JSON.stringify(obj) };
+    }
+    async function tapNode(d, node, args, flat) {
+      const target = nodes.tapTarget(node);
+      let hit = null;
+      if (flat) hit = nodes.hitTest(flat, target.x, target.y);
+      if (node.responsible === false && args.force !== true) {
+        const err = new Error(
+          "\u8282\u70B9 " + node.path + " \u4E8B\u4EF6\u4E0D\u53EF\u89E6\u8FBE\uFF08\u4E0D\u53EF\u89C1\u6216\u88AB\u4E0A\u5C42\u62E6\u622A\uFF09\uFF0C\u9884\u6D4B\u70B9\u51FB\u4E0D\u751F\u6548\u3002\u4F20 force:true \u5F3A\u5236\u70B9\u51FB\u3002"
+        );
+        err.detail = { node: nodes.compactNode(node), hitTest: hit };
+        throw err;
+      }
+      await d.tapGame(target.x, target.y, { holdMs: args.holdMs });
+      const out = {
+        ok: true,
+        x: target.x,
+        y: target.y,
+        node: nodes.compactNode(node),
+        predictedHit: hit ? hit.hit : null
+      };
+      if (node.responsible === false) out.note = "force \u70B9\u51FB\uFF08\u8282\u70B9\u4E0D\u53EF\u89E6\u8FBE\uFF09";
+      return { content: [jsonText(out)], structuredContent: out };
     }
     function compactRunSummary(s) {
       if (!s || typeof s !== "object") return s;
@@ -15377,6 +16309,241 @@ var require_server = __commonJS({
           const d = await ensureDriver();
           const layout = await d.layout({ refresh: args.refresh !== false });
           return { content: [jsonText(layout)], structuredContent: layout };
+        }
+      },
+      {
+        name: "wxgame_node_tree",
+        description: "\u8BFB\u53D6\u5F15\u64CE\u8282\u70B9\u6811\uFF08\u5BF9\u9F50\u5B98\u65B9 MiniGameTest \u7684 engineTest \u63A5\u5165\u89C4\u8303\uFF09\u3002\u6E38\u620F\u81EA\u5E26 engineTest \u76F4\u63A5\u8BFB\uFF1BCocos/Laya/Egret \u672A\u9002\u914D\u65F6\u81EA\u52A8\u6CE8\u5165\u8FD0\u884C\u65F6\u9002\u914D\u5668\uFF08\u4E0D\u6539\u6E90\u7801\uFF09\u3002\u8BED\u4E49\u8282\u70B9\u6BD4\u622A\u56FE\u627E\u56FE\u66F4\u7A33\uFF0Cresponsible \u5B57\u6BB5\u53EF\u9884\u5224\u70B9\u51FB\u662F\u5426\u751F\u6548\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            depth: { type: "number", description: "\u5185\u8054\u56DE\u4F20\u7684\u6811\u6DF1\u5EA6\uFF0C\u9ED8\u8BA4 3\uFF08\u5B8C\u6574\u6811\u59CB\u7EC8\u843D\u76D8\uFF09" },
+            includeInvisible: { type: "boolean", description: "\u7EDF\u8BA1\u662F\u5426\u5305\u542B\u4E0D\u53EF\u89C1\u8282\u70B9\uFF0C\u9ED8\u8BA4 true" },
+            save: { type: "string", description: "\u843D\u76D8\u6587\u4EF6\u540D\uFF08\u76F8\u5BF9 artifacts \u76EE\u5F55 nodes/\uFF0C\u4E0D\u80FD\u542B ..\uFF09" }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            available: { type: "boolean" },
+            source: { type: ["string", "null"], description: "engine=\u5F15\u64CE\u81EA\u5E26 | injected-<\u5F15\u64CE>=\u8FD0\u884C\u65F6\u6CE8\u5165" },
+            engine: { type: ["string", "null"] },
+            nodeCount: { type: "number" },
+            treeFile: { type: ["string", "null"] }
+          },
+          required: ["available"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          const d = await ensureDriver();
+          const meta = await nodes.fetchTree(d);
+          if (!meta.available) {
+            const out2 = { available: false, reason: meta.reason, hint: "\u81EA\u7814/\u65E7\u5F15\u64CE\u65E0 engineTest \u65F6\u56DE\u9000\u56FE\u50CF/\u72B6\u6001\u901A\u9053\uFF08find_image / state\uFF09" };
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          const flat = nodes.flatten(meta.tree, { includeInvisible: args.includeInvisible !== false });
+          const stats = nodes.treeStats(flat);
+          const treeFile = nodes.saveTree(d, { ...meta, ...stats, savedAt: (/* @__PURE__ */ new Date()).toISOString() }, meta.tree);
+          const out = {
+            available: true,
+            source: meta.source,
+            engine: meta.engine,
+            ...stats,
+            treeFile,
+            tree: nodes.pruneTree(meta.tree, args.depth == null ? 3 : Math.max(0, Math.min(8, args.depth)))
+          };
+          return { content: [jsonText(out)], structuredContent: out };
+        }
+      },
+      {
+        name: "wxgame_node_find",
+        description: "\u6309\u540D\u79F0/\u7C7B\u578B/\u53EF\u89C1/\u53EF\u89E6\u8FBE\u6761\u4EF6\u5728\u8282\u70B9\u6811\u91CC\u627E\u8282\u70B9\uFF0C\u8FD4\u56DE\u5E26 centerX/centerY \u7684\u5339\u914D\u5217\u8868\uFF08\u53EF\u76F4\u63A5\u4F5C\u4E3A tap \u5750\u6807\uFF0C\u6216 wxgame_run \u6B65\u9AA4\u91CC use \u5F15\u7528\uFF09\u3002name \u652F\u6301\u300C\u5305\u542B\u300D\u6216 /\u6B63\u5219/i \u4E24\u79CD\u5199\u6CD5\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "\u8282\u70B9\u540D\uFF0C\u5305\u542B\u5339\u914D\uFF1B/pattern/i \u8D70\u6B63\u5219" },
+            type: { type: "string", description: "\u8BED\u4E49\u7C7B\u578B\uFF1Abutton/label/sprite/scrollView/editBox/toggle \u7B49" },
+            class: { type: "string", description: "\u5F15\u64CE\u7C7B\u540D\uFF0C\u5305\u542B\u5339\u914D" },
+            visible: { type: "boolean", description: "\u6309\u53EF\u89C1\u6027\u8FC7\u6EE4" },
+            responsible: { type: "boolean", description: "\u6309\u4E8B\u4EF6\u53EF\u89E6\u8FBE\u8FC7\u6EE4\uFF08true=\u70B9\u4E86\u4F1A\u751F\u6548\uFF09" },
+            limit: { type: "number", description: "\u6700\u591A\u8FD4\u56DE\u6761\u6570\uFF0C\u9ED8\u8BA4 20" }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            count: { type: "number" },
+            matches: { type: "array", items: { type: "object", additionalProperties: true } }
+          },
+          required: ["count"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          const d = await ensureDriver();
+          const meta = await nodes.fetchTree(d);
+          if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || "") + "\u3002\u53EF\u5148 wxgame_node_tree \u67E5\u770B\u539F\u56E0\uFF0C\u6216\u56DE\u9000 find_image\u3002");
+          const flat = nodes.flatten(meta.tree);
+          const res = nodes.findNodes(flat, {
+            name: args.name,
+            type: args.type,
+            class: args.class,
+            visible: args.visible,
+            responsible: args.responsible,
+            limit: args.limit
+          });
+          const out = { ...res, source: meta.source, engine: meta.engine, totalNodes: flat.length };
+          return { content: [jsonText(out)], structuredContent: out };
+        }
+      },
+      {
+        name: "wxgame_node_tap",
+        description: "\u6309\u8282\u70B9\u540D\u6216\u8DEF\u5F84\u70B9\u51FB\uFF1A\u81EA\u52A8\u53D6\u8282\u70B9\u4E2D\u5FC3\uFF08\u6E38\u620F\u5750\u6807\uFF09\u3002\u9ED8\u8BA4\u8981\u6C42\u8282\u70B9\u4E8B\u4EF6\u53EF\u89E6\u8FBE\uFF08responsible\uFF09\uFF0C\u88AB\u6D6E\u5C42\u906E\u6321/\u4E0D\u53EF\u89C1\u4F1A\u62D2\u7EDD\u5E76\u7ED9\u51FA\u62E6\u622A\u8005\uFF0Cforce=true \u53EF\u5F3A\u5236\u70B9\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "\u8282\u70B9\u540D\uFF08\u5305\u542B\u5339\u914D\uFF09\u3002\u4E0E path \u4E8C\u9009\u4E00" },
+            path: { type: "string", description: "\u8282\u70B9\u8DEF\u5F84\uFF08node_find \u8FD4\u56DE\u7684 path\uFF09" },
+            index: { type: "number", description: "\u591A\u4E2A\u5339\u914D\u65F6\u7684\u5E8F\u53F7\uFF080 \u8D77\uFF09\uFF0C\u9ED8\u8BA4 0" },
+            force: { type: "boolean", description: "responsible=false \u65F6\u4ECD\u5F3A\u5236\u70B9\u51FB\uFF0C\u9ED8\u8BA4 false" },
+            holdMs: { type: "number", description: "\u6309\u4F4F\u65F6\u957F\u6BEB\u79D2\uFF0C\u9ED8\u8BA4 80" }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            x: { type: "number" },
+            y: { type: "number" },
+            node: { type: ["object", "null"], additionalProperties: true }
+          },
+          required: ["ok"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          const d = await ensureDriver();
+          if (!args.name && !args.path) throw new Error("\u9700\u8981 name \u6216 path \u53C2\u6570");
+          const meta = await nodes.fetchTree(d);
+          if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || ""));
+          const flat = nodes.flatten(meta.tree);
+          const filter = { limit: 50 };
+          if (args.path) {
+            const exact = flat.filter((n) => n.path === args.path || n.path.replace(/#\d+$/, "") === args.path.replace(/#\d+$/, ""));
+            if (!exact.length) throw new Error("\u672A\u627E\u5230 path=" + args.path + " \u7684\u8282\u70B9\uFF1B\u53EF\u5148 wxgame_node_find \u67E5\u770B\u5F53\u524D\u6811");
+            if (exact.length > 1 && args.index == null) throw new Error("path \u5339\u914D\u5230 " + exact.length + " \u4E2A\u8282\u70B9\uFF0C\u4F20 index \u6307\u5B9A\u4E00\u4E2A");
+            const node = exact[args.index || 0];
+            return tapNode(d, node, args, flat);
+          }
+          const res = nodes.findNodes(flat, { ...filter, name: args.name });
+          if (!res.count) throw new Error("\u672A\u627E\u5230 name \u5305\u542B\u300C" + args.name + "\u300D\u7684\u8282\u70B9\uFF1B\u7528 wxgame_node_tree \u6216 node_find \u67E5\u770B\u5F53\u524D\u8282\u70B9");
+          if (res.count > 1 && args.index == null) {
+            throw new Error("name \u5339\u914D\u5230 " + res.count + " \u4E2A\u8282\u70B9\uFF1A" + res.matches.slice(0, 5).map((m) => m.path).join(" | ") + "\uFF1B\u4F20 index \u6307\u5B9A\u4E00\u4E2A");
+          }
+          return tapNode(d, res.matches[args.index || 0], args, flat);
+        }
+      },
+      {
+        name: "wxgame_node_hittest",
+        description: "\u547D\u4E2D\u9884\u5224\uFF1A\u7ED9\u5B9A\u6E38\u620F\u5750\u6807\uFF0C\u6309\u8282\u70B9\u6811\u63A8\u65AD\u5B9E\u9645\u63A5\u6536\u4E8B\u4EF6\u7684\u8282\u70B9\uFF08\u53EF\u89C1 + \u53EF\u89E6\u8FBE + \u5305\u542B\u8BE5\u70B9\uFF0C\u53D6\u6700\u6DF1\u5C42\uFF09\u3002\u70B9\u51FB\u524D\u7528\u5B83\u9A8C\u8BC1\u300C\u70B9\u4E86\u4F1A\u4E0D\u4F1A\u751F\u6548\u300D\uFF0C\u8FD4\u56DE\u88AB\u6D6E\u5C42\u62E6\u622A\u7684 blocking \u8282\u70B9\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            x: { type: "number", description: "X \u5750\u6807\uFF08\u6E38\u620F\u5750\u6807\uFF09" },
+            y: { type: "number", description: "Y \u5750\u6807\uFF08\u6E38\u620F\u5750\u6807\uFF09" }
+          },
+          required: ["x", "y"]
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            hit: { type: "boolean" },
+            node: { type: ["object", "null"], additionalProperties: true },
+            blocking: { type: "array", items: { type: "object", additionalProperties: true } }
+          },
+          required: ["hit"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          const d = await ensureDriver();
+          const meta = await nodes.fetchTree(d);
+          if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || ""));
+          const flat = nodes.flatten(meta.tree);
+          const out = { ...nodes.hitTest(flat, args.x, args.y), source: meta.source, engine: meta.engine };
+          return { content: [jsonText(out)], structuredContent: out };
+        }
+      },
+      {
+        name: "wxgame_record",
+        description: "\u672C\u5730\u5F55\u5236\u56DE\u653E\uFF1Astart \u540E\u5728\u6A21\u62DF\u5668\u91CC\u4EBA\u5DE5\u64CD\u4F5C\uFF0C\u89E6\u6478\u5E8F\u5217\u88AB\u5F55\u4E0B\uFF1Bstop \u5BFC\u51FA\u4E3A replay \u6587\u4EF6\uFF08\u6E38\u620F\u5750\u6807\u5DF2\u6821\u51C6\uFF09\uFF0C\u7528 wxgame_replay \u56DE\u653E\u3002\u9002\u5408\u300C\u7B56\u5212/\u6D4B\u8BD5\u81EA\u5DF1\u73A9\u4E00\u904D\u5173\u952E\u8DEF\u5F84\uFF0CAI \u8D1F\u8D23\u56DE\u653E\u4E0E\u65AD\u8A00\u300D\u3002start \u65F6\u4F1A\u6D3E\u53D1\u4E24\u4E2A\u6821\u51C6\u89E6\u6478\u6D4B\u51FA\u5750\u6807\u53D8\u6362\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["start", "status", "stop"], description: "start \u5F00\u59CB\u5F55\u5236 | status \u67E5\u770B\u8FDB\u5EA6 | stop \u5BFC\u51FA\uFF0C\u9ED8\u8BA4 status" },
+            calibrate: { type: "boolean", description: "start \u65F6\u662F\u5426\u505A\u53CC\u70B9\u5750\u6807\u6821\u51C6\uFF08\u4F1A\u6D3E\u53D1\u4E24\u6B21\u89E6\u6478\uFF09\uFF0C\u9ED8\u8BA4 true" }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            recording: { type: "boolean" }
+          },
+          required: ["ok"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          const d = await ensureDriver();
+          const action = args.action || "status";
+          if (action === "start") {
+            const out2 = await record.start(d, { calibrate: args.calibrate !== false });
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          if (action === "stop") {
+            const out2 = await record.stop(d);
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          const out = await record.statusRecord(d);
+          return { content: [jsonText(out)], structuredContent: out };
+        }
+      },
+      {
+        name: "wxgame_export_minigametest",
+        description: "\u628A wxgame_run \u7684 steps \u751F\u6210\u5B98\u65B9 MiniGameTest \u6846\u67B6\u7684 test.js\uFF08\u672C\u5730\u8DD1\u8FC7\u7684\u6D41\u7A0B\u539F\u6837\u642C\u5230\u4E91\u6D4B\u771F\u673A\uFF09\u3002tap/drag/sleep/\u8282\u70B9\u6B65\u9AA4\u5B8C\u6574\u6620\u5C04\uFF1B\u8868\u8FBE\u5F0F\u7C7B\u6B65\u9AA4\uFF08assert/waitFor/eval\uFF09\u5BFC\u51FA\u4E3A TODO \u6CE8\u91CA\u63D0\u793A\u4EBA\u5DE5\u6539\u5199\uFF0C\u8FD4\u56DE unmapped \u6E05\u5355\u3002\u4E0D\u9700\u8981\u8FDE\u63A5\u6E38\u620F\uFF0C\u79BB\u7EBF\u53EF\u7528\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            steps: {
+              type: "array",
+              description: "\u4E0E wxgame_run \u76F8\u540C\u7684\u6B65\u9AA4 DSL",
+              items: { type: "object", additionalProperties: true }
+            },
+            title: { type: "string", description: "\u7528\u4F8B\u6807\u9898\uFF08\u5199\u8FDB\u751F\u6210\u6587\u4EF6\u5934\u6CE8\u91CA\uFF09" },
+            save: { type: "string", description: "\u843D\u76D8\u6587\u4EF6\u540D\uFF08\u76F8\u5BF9 artifacts \u76EE\u5F55 exports/\uFF0C\u4E0D\u80FD\u542B ..\uFF09" }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            file: { type: ["string", "null"] },
+            steps: { type: "number" },
+            mapped: { type: "number" },
+            unmapped: { type: "array", items: { type: "object", additionalProperties: true } }
+          },
+          required: ["steps"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          if (!Array.isArray(args.steps) || !args.steps.length) throw new Error("steps \u4E0D\u80FD\u4E3A\u7A7A");
+          const { code, unmapped, steps, mapped } = exportMinigametest(args.steps, { title: args.title || "exported case" });
+          let file = null;
+          try {
+            const d = await ensureDriver();
+            const name = args.save ? safeWritePath(path.join("exports", args.save), d.artifactsDir) : null;
+            const r = saveExport(d, code, { unmapped, steps, mapped }, args.save);
+            file = r.file;
+          } catch (e) {
+          }
+          const out = { steps, mapped, unmapped, file, codePreview: code.slice(0, 600), fullCode: file ? void 0 : code };
+          return { content: [jsonText(out)], structuredContent: out };
         }
       },
       {
@@ -16213,18 +17380,19 @@ var require_server = __commonJS({
       },
       {
         name: "wxgame_perf",
-        description: "\u6027\u80FD\uFF1A\u57FA\u7EBF\u5BF9\u6BD4\u3001\u5E27\u7A33\u5B9A\u6027\u5206\u6790\u3001\u4F4E\u7AEF\u673A CPU \u964D\u901F\u3002action=frames \u7EDF\u8BA1 P95/P99 \u5E27\u65F6\u95F4\u4E0E\u957F\u5E27\u5360\u6BD4\u5E76\u5728\u5361\u987F\u65F6\u622A\u56FE\uFF1Baction=throttle \u6309\u500D\u7387\u964D\u4F4E CPU\uFF08rate=1 \u6062\u590D\uFF09\uFF0C\u4F20 seconds \u5219\u964D\u901F\u540E\u987A\u5E26\u505A\u4E00\u6B21\u5E27\u7EDF\u8BA1\u3002",
+        description: "\u6027\u80FD\uFF1A\u57FA\u7EBF\u5BF9\u6BD4\u3001\u5E27\u7A33\u5B9A\u6027\u5206\u6790\u3001\u4F4E\u7AEF\u673A CPU \u964D\u901F\u3001CPU \u706B\u7130\u5B9A\u4F4D\u3002action=frames \u7EDF\u8BA1 P95/P99 \u5E27\u65F6\u95F4\u4E0E\u957F\u5E27\u5360\u6BD4\u5E76\u5728\u5361\u987F\u65F6\u622A\u56FE\uFF1Baction=throttle \u6309\u500D\u7387\u964D\u4F4E CPU\uFF08rate=1 \u6062\u590D\uFF09\uFF0C\u4F20 seconds \u5219\u964D\u901F\u540E\u987A\u5E26\u505A\u4E00\u6B21\u5E27\u7EDF\u8BA1\uFF1Baction=profile \u91C7\u6837 seconds \u79D2\u7ED9\u51FA\u81EA\u8017\u65F6 top-N \u51FD\u6570\uFF08\u5E26 sourceMap \u6E90\u7801\u884C\uFF09\uFF0C\u5B8C\u6574 .cpuprofile \u843D\u76D8\u53EF\u62D6\u8FDB Chrome DevTools\u3002",
         inputSchema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["get", "baseline", "compare", "frames", "throttle"], description: "get | baseline | compare | frames | throttle\uFF0C\u9ED8\u8BA4 get" },
+            action: { type: "string", enum: ["get", "baseline", "compare", "frames", "throttle", "profile"], description: "get | baseline | compare | frames | throttle | profile\uFF0C\u9ED8\u8BA4 get" },
             file: { type: "string", description: "\u57FA\u7EBF\u6587\u4EF6\u540D\uFF08\u76F8\u5BF9 artifacts \u76EE\u5F55\uFF0C\u4E0D\u80FD\u542B ..\uFF09\uFF0C\u9ED8\u8BA4 baselines/perf-baseline.json" },
             fpsDropPct: { type: "number", description: "FPS \u4E0B\u964D\u5224\u5B9A\u9608\u503C\uFF08%\uFF09\uFF0C\u9ED8\u8BA4 15" },
             heapGrowPct: { type: "number", description: "\u5806\u5185\u5B58\u589E\u957F\u5224\u5B9A\u9608\u503C\uFF08%\uFF09\uFF0C\u9ED8\u8BA4 30" },
-            seconds: { type: "number", description: "frames / throttle \u7684\u91C7\u6837\u65F6\u957F\uFF08\u79D2\uFF09\uFF0C\u9ED8\u8BA4 5" },
+            seconds: { type: "number", description: "frames / throttle / profile \u7684\u91C7\u6837\u65F6\u957F\uFF08\u79D2\uFF09\uFF0C\u9ED8\u8BA4 5" },
             longFrameRatioMax: { type: "number", description: "frames\uFF1A\u957F\u5E27\uFF08>33ms\uFF09\u5360\u6BD4\u4E0A\u9650\uFF0C\u9ED8\u8BA4 0.05" },
             p99MaxMs: { type: "number", description: "frames\uFF1AP99 \u5E27\u65F6\u95F4\u4E0A\u9650\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4 50" },
-            rate: { type: "number", description: "throttle\uFF1ACPU \u964D\u901F\u500D\u7387\uFF0C\u4F4E\u7AEF\u673A\u5E38\u7528 4 \u6216 6\uFF0C1 \u8868\u793A\u6062\u590D" }
+            rate: { type: "number", description: "throttle\uFF1ACPU \u964D\u901F\u500D\u7387\uFF0C\u4F4E\u7AEF\u673A\u5E38\u7528 4 \u6216 6\uFF0C1 \u8868\u793A\u6062\u590D" },
+            topN: { type: "number", description: "profile\uFF1A\u8FD4\u56DE\u81EA\u8017\u65F6\u524D N \u7684\u51FD\u6570\uFF0C\u9ED8\u8BA4 10" }
           }
         },
         outputSchema: SCHEMA_OBJ,
@@ -16239,6 +17407,15 @@ var require_server = __commonJS({
             const res = await measureFrames(d, { seconds, longFrameRatioMax: args.longFrameRatioMax, p99MaxMs: args.p99MaxMs });
             res.cpuThrottle = await getCpuThrottle(d);
             attachSection("frames", res, res.anomalies);
+            return { content: [jsonText(res)] };
+          }
+          if (action === "profile") {
+            const seconds = args.seconds === void 0 ? 5 : args.seconds;
+            const topN = args.topN === void 0 ? 10 : args.topN;
+            const saveFile = safeWritePath("cpuprofile/cpu-" + stamp() + ".cpuprofile", d.artifactsDir);
+            const res = await profileCpu(d, { seconds, topN, resolver: await getResolver(d).catch(() => null), saveFile });
+            if (!res.ok) throw new Error(res.reason);
+            attachSection("cpuProfile", res, []);
             return { content: [jsonText(res)] };
           }
           if (action === "throttle") {
@@ -16924,8 +18101,8 @@ var require_server = __commonJS({
                 properties: {
                   type: {
                     type: "string",
-                    enum: ["screenshot", "findImage", "tap", "longPress", "drag", "waitFor", "assert", "state", "eval", "sleep"],
-                    description: "screenshot | findImage | tap | longPress | drag | waitFor | assert | state | eval | sleep"
+                    enum: ["screenshot", "findImage", "tap", "longPress", "drag", "waitFor", "assert", "state", "eval", "sleep", "nodeFind", "nodeTap", "assertNode"],
+                    description: "screenshot | findImage | tap | longPress | drag | waitFor | assert | state | eval | sleep | nodeFind | nodeTap | assertNode"
                   },
                   as: { type: "string", description: '\u628A\u672C\u6B65\u7ED3\u679C\u5B58\u4E3A\u53D8\u91CF\uFF0C\u4F9B\u540E\u7EED\u6B65\u9AA4\u5F15\u7528\uFF08\u5982\u627E\u56FE\u7ED3\u679C "btn"\uFF09' },
                   onFail: { type: "string", enum: ["stop", "continue", "skip"], description: "\u5931\u8D25\u5904\u7406\uFF1Astop \u505C\u6B62\uFF08\u9ED8\u8BA4\uFF09| continue \u7EE7\u7EED | skip \u8DF3\u8FC7\u540E\u7EED N \u6B65\uFF08\u89C1 skip\uFF09" },
@@ -16956,7 +18133,13 @@ var require_server = __commonJS({
                   toUse: { type: "string", description: "drag\uFF1A\u7EC8\u70B9\u4F7F\u7528\u53D8\u91CF\u5750\u6807" },
                   expr: { type: "string", description: "waitFor/assert/eval\uFF1A\u5728\u6E38\u620F\u4E0A\u4E0B\u6587\u6C42\u503C\u7684\u8868\u8FBE\u5F0F\uFF1Bassert \u8981\u6C42\u8FD4\u56DE true" },
                   timeoutMs: { type: "number", description: "waitFor\uFF1A\u8D85\u65F6\u6BEB\u79D2\uFF0C\u9ED8\u8BA4 5000" },
-                  message: { type: "string", description: "assert\uFF1A\u5931\u8D25\u65F6\u7684\u8BF4\u660E" },
+                  message: { type: "string", description: "assert/assertNode\uFF1A\u5931\u8D25\u65F6\u7684\u8BF4\u660E" },
+                  name: { type: "string", description: "nodeFind/nodeTap/assertNode\uFF1A\u8282\u70B9\u540D\uFF08\u5305\u542B\u5339\u914D\uFF09" },
+                  path: { type: "string", description: "nodeFind/nodeTap/assertNode\uFF1A\u8282\u70B9\u8DEF\u5F84\uFF08node_find \u8FD4\u56DE\u7684 path\uFF09" },
+                  nodeType: { type: "string", description: "nodeFind/assertNode\uFF1A\u8282\u70B9\u8BED\u4E49\u7C7B\u578B\uFF08button/label/sprite\u2026\uFF09" },
+                  index: { type: "number", description: "nodeTap\uFF1A\u591A\u5339\u914D\u65F6\u7684\u5E8F\u53F7\uFF080 \u8D77\uFF09" },
+                  force: { type: "boolean", description: "nodeTap\uFF1Aresponsible=false \u65F6\u5F3A\u5236\u70B9\u51FB" },
+                  minCount: { type: "number", description: "assertNode\uFF1A\u6700\u5C11\u5339\u914D\u6570\uFF0C\u9ED8\u8BA4 1" },
                   ms: { type: "number", description: "sleep\uFF1A\u7B49\u5F85\u6BEB\u79D2\uFF0C\u9ED8\u8BA4 500" }
                 },
                 required: ["type"]
@@ -17104,6 +18287,10 @@ var require_server = __commonJS({
     var ANNOTATIONS = {
       wxgame_attach: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_layout: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      wxgame_node_tree: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      wxgame_node_find: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      wxgame_node_tap: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      wxgame_node_hittest: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_screenshot: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_find_image: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_stitch: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },

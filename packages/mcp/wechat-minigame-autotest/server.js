@@ -13,7 +13,7 @@ const { SourceResolver } = require('./lib/sourcemap')
 const { CoverageCollector } = require('./lib/coverage')
 const { runExplore, replayActions } = require('./lib/explore')
 const { writeReport, analyzeRun } = require('./lib/report')
-const { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle } = require('./lib/perf')
+const { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle, profileCpu } = require('./lib/perf')
 const { analyzeImage } = require('./lib/vision')
 const { runSession } = require('./lib/pipeline')
 const { diffPng } = require('./lib/diff')
@@ -29,10 +29,13 @@ const screencast = require('./lib/screencast')
 const inject = require('./lib/inject')
 const { runSteps } = require('./lib/run')
 const { measureFrames } = require('./lib/frame-stats')
+const nodes = require('./lib/nodes')
+const record = require('./lib/record')
+const { exportMinigametest, saveExport } = require('./lib/export-test')
 const PROMPTS = require('./lib/prompts')
 
 const SERVER_NAME = 'wechat-minigame-autotest'
-const SERVER_VERSION = '2.1.0'
+const SERVER_VERSION = '2.2.0'
 // 被安装进 node_modules（npx / npm i）时包目录不可靠，产物改写到当前工作目录
 const TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname
 
@@ -212,6 +215,30 @@ function resolvePath(p) {
 // 回传统一用紧凑 JSON：两格缩进会让同样的内容多占 50% 以上 token；缩进格式只用于落盘文件
 function jsonText(obj) {
   return { type: 'text', text: JSON.stringify(obj) }
+}
+
+// 节点点击：取中心坐标点下；responsible=false（被遮挡/无监听）默认拒绝并说明拦截者
+async function tapNode(d, node, args, flat) {
+  const target = nodes.tapTarget(node)
+  let hit = null
+  if (flat) hit = nodes.hitTest(flat, target.x, target.y)
+  if (node.responsible === false && args.force !== true) {
+    const err = new Error(
+      '节点 ' + node.path + ' 事件不可触达（不可见或被上层拦截），预测点击不生效。传 force:true 强制点击。'
+    )
+    err.detail = { node: nodes.compactNode(node), hitTest: hit }
+    throw err
+  }
+  await d.tapGame(target.x, target.y, { holdMs: args.holdMs })
+  const out = {
+    ok: true,
+    x: target.x,
+    y: target.y,
+    node: nodes.compactNode(node),
+    predictedHit: hit ? hit.hit : null
+  }
+  if (node.responsible === false) out.note = 'force 点击（节点不可触达）'
+  return { content: [jsonText(out)], structuredContent: out }
 }
 
 // 大结果裁剪：summaryOnly 时去掉 trace/异常明细，只保留判定所需字段，降低上下文占用
@@ -441,6 +468,246 @@ const TOOLS = [
       const d = await ensureDriver()
       const layout = await d.layout({ refresh: args.refresh !== false })
       return { content: [jsonText(layout)], structuredContent: layout }
+    }
+  },
+  {
+    name: 'wxgame_node_tree',
+    description:
+      '读取引擎节点树（对齐官方 MiniGameTest 的 engineTest 接入规范）。游戏自带 engineTest 直接读；Cocos/Laya/Egret 未适配时自动注入运行时适配器（不改源码）。语义节点比截图找图更稳，responsible 字段可预判点击是否生效。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        depth: { type: 'number', description: '内联回传的树深度，默认 3（完整树始终落盘）' },
+        includeInvisible: { type: 'boolean', description: '统计是否包含不可见节点，默认 true' },
+        save: { type: 'string', description: '落盘文件名（相对 artifacts 目录 nodes/，不能含 ..）' }
+      }
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        available: { type: 'boolean' },
+        source: { type: ['string', 'null'], description: 'engine=引擎自带 | injected-<引擎>=运行时注入' },
+        engine: { type: ['string', 'null'] },
+        nodeCount: { type: 'number' },
+        treeFile: { type: ['string', 'null'] }
+      },
+      required: ['available'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const meta = await nodes.fetchTree(d)
+      if (!meta.available) {
+        const out = { available: false, reason: meta.reason, hint: '自研/旧引擎无 engineTest 时回退图像/状态通道（find_image / state）' }
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      const flat = nodes.flatten(meta.tree, { includeInvisible: args.includeInvisible !== false })
+      const stats = nodes.treeStats(flat)
+      const treeFile = nodes.saveTree(d, { ...meta, ...stats, savedAt: new Date().toISOString() }, meta.tree)
+      const out = {
+        available: true,
+        source: meta.source,
+        engine: meta.engine,
+        ...stats,
+        treeFile,
+        tree: nodes.pruneTree(meta.tree, args.depth == null ? 3 : Math.max(0, Math.min(8, args.depth)))
+      }
+      return { content: [jsonText(out)], structuredContent: out }
+    }
+  },
+  {
+    name: 'wxgame_node_find',
+    description:
+      '按名称/类型/可见/可触达条件在节点树里找节点，返回带 centerX/centerY 的匹配列表（可直接作为 tap 坐标，或 wxgame_run 步骤里 use 引用）。name 支持「包含」或 /正则/i 两种写法。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '节点名，包含匹配；/pattern/i 走正则' },
+        type: { type: 'string', description: '语义类型：button/label/sprite/scrollView/editBox/toggle 等' },
+        class: { type: 'string', description: '引擎类名，包含匹配' },
+        visible: { type: 'boolean', description: '按可见性过滤' },
+        responsible: { type: 'boolean', description: '按事件可触达过滤（true=点了会生效）' },
+        limit: { type: 'number', description: '最多返回条数，默认 20' }
+      }
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        count: { type: 'number' },
+        matches: { type: 'array', items: { type: 'object', additionalProperties: true } }
+      },
+      required: ['count'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const meta = await nodes.fetchTree(d)
+      if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || '') + '。可先 wxgame_node_tree 查看原因，或回退 find_image。')
+      const flat = nodes.flatten(meta.tree)
+      const res = nodes.findNodes(flat, {
+        name: args.name, type: args.type, class: args.class,
+        visible: args.visible, responsible: args.responsible, limit: args.limit
+      })
+      const out = { ...res, source: meta.source, engine: meta.engine, totalNodes: flat.length }
+      return { content: [jsonText(out)], structuredContent: out }
+    }
+  },
+  {
+    name: 'wxgame_node_tap',
+    description:
+      '按节点名或路径点击：自动取节点中心（游戏坐标）。默认要求节点事件可触达（responsible），被浮层遮挡/不可见会拒绝并给出拦截者，force=true 可强制点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '节点名（包含匹配）。与 path 二选一' },
+        path: { type: 'string', description: '节点路径（node_find 返回的 path）' },
+        index: { type: 'number', description: '多个匹配时的序号（0 起），默认 0' },
+        force: { type: 'boolean', description: 'responsible=false 时仍强制点击，默认 false' },
+        holdMs: { type: 'number', description: '按住时长毫秒，默认 80' }
+      }
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        node: { type: ['object', 'null'], additionalProperties: true }
+      },
+      required: ['ok'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      if (!args.name && !args.path) throw new Error('需要 name 或 path 参数')
+      const meta = await nodes.fetchTree(d)
+      if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || ''))
+      const flat = nodes.flatten(meta.tree)
+      const filter = { limit: 50 }
+      if (args.path) {
+        // 精确 path 匹配（忽略重名后缀 #n）
+        const exact = flat.filter((n) => n.path === args.path || n.path.replace(/#\d+$/, '') === args.path.replace(/#\d+$/, ''))
+        if (!exact.length) throw new Error('未找到 path=' + args.path + ' 的节点；可先 wxgame_node_find 查看当前树')
+        if (exact.length > 1 && args.index == null) throw new Error('path 匹配到 ' + exact.length + ' 个节点，传 index 指定一个')
+        const node = exact[args.index || 0]
+        return tapNode(d, node, args, flat)
+      }
+      const res = nodes.findNodes(flat, { ...filter, name: args.name })
+      if (!res.count) throw new Error('未找到 name 包含「' + args.name + '」的节点；用 wxgame_node_tree 或 node_find 查看当前节点')
+      if (res.count > 1 && args.index == null) {
+        throw new Error('name 匹配到 ' + res.count + ' 个节点：' + res.matches.slice(0, 5).map((m) => m.path).join(' | ') + '；传 index 指定一个')
+      }
+      return tapNode(d, res.matches[args.index || 0], args, flat)
+    }
+  },
+  {
+    name: 'wxgame_node_hittest',
+    description:
+      '命中预判：给定游戏坐标，按节点树推断实际接收事件的节点（可见 + 可触达 + 包含该点，取最深层）。点击前用它验证「点了会不会生效」，返回被浮层拦截的 blocking 节点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'X 坐标（游戏坐标）' },
+        y: { type: 'number', description: 'Y 坐标（游戏坐标）' }
+      },
+      required: ['x', 'y']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        hit: { type: 'boolean' },
+        node: { type: ['object', 'null'], additionalProperties: true },
+        blocking: { type: 'array', items: { type: 'object', additionalProperties: true } }
+      },
+      required: ['hit'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const meta = await nodes.fetchTree(d)
+      if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || ''))
+      const flat = nodes.flatten(meta.tree)
+      const out = { ...nodes.hitTest(flat, args.x, args.y), source: meta.source, engine: meta.engine }
+      return { content: [jsonText(out)], structuredContent: out }
+    }
+  },
+  {
+    name: 'wxgame_record',
+    description:
+      '本地录制回放：start 后在模拟器里人工操作，触摸序列被录下；stop 导出为 replay 文件（游戏坐标已校准），用 wxgame_replay 回放。适合「策划/测试自己玩一遍关键路径，AI 负责回放与断言」。start 时会派发两个校准触摸测出坐标变换。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'status', 'stop'], description: 'start 开始录制 | status 查看进度 | stop 导出，默认 status' },
+        calibrate: { type: 'boolean', description: 'start 时是否做双点坐标校准（会派发两次触摸），默认 true' }
+      }
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        recording: { type: 'boolean' }
+      },
+      required: ['ok'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const action = args.action || 'status'
+      if (action === 'start') {
+        const out = await record.start(d, { calibrate: args.calibrate !== false })
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      if (action === 'stop') {
+        const out = await record.stop(d)
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      const out = await record.statusRecord(d)
+      return { content: [jsonText(out)], structuredContent: out }
+    }
+  },
+  {
+    name: 'wxgame_export_minigametest',
+    description:
+      '把 wxgame_run 的 steps 生成官方 MiniGameTest 框架的 test.js（本地跑过的流程原样搬到云测真机）。tap/drag/sleep/节点步骤完整映射；表达式类步骤（assert/waitFor/eval）导出为 TODO 注释提示人工改写，返回 unmapped 清单。不需要连接游戏，离线可用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          description: '与 wxgame_run 相同的步骤 DSL',
+          items: { type: 'object', additionalProperties: true }
+        },
+        title: { type: 'string', description: '用例标题（写进生成文件头注释）' },
+        save: { type: 'string', description: '落盘文件名（相对 artifacts 目录 exports/，不能含 ..）' }
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        file: { type: ['string', 'null'] },
+        steps: { type: 'number' },
+        mapped: { type: 'number' },
+        unmapped: { type: 'array', items: { type: 'object', additionalProperties: true } }
+      },
+      required: ['steps'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      if (!Array.isArray(args.steps) || !args.steps.length) throw new Error('steps 不能为空')
+      const { code, unmapped, steps, mapped } = exportMinigametest(args.steps, { title: args.title || 'exported case' })
+      // 无驱动也能导出；连接着时产物才落盘（保持离线可用）
+      let file = null
+      try {
+        const d = await ensureDriver()
+        const name = args.save ? safeWritePath(path.join('exports', args.save), d.artifactsDir) : null
+        const r = saveExport(d, code, { unmapped, steps, mapped }, args.save)
+        file = r.file
+      } catch (e) {
+        // 未连接驱动：返回代码本体不落盘
+      }
+      const out = { steps, mapped, unmapped, file, codePreview: code.slice(0, 600), fullCode: file ? undefined : code }
+      return { content: [jsonText(out)], structuredContent: out }
     }
   },
   {
@@ -1301,18 +1568,19 @@ const TOOLS = [
   {
     name: 'wxgame_perf',
     description:
-      '性能：基线对比、帧稳定性分析、低端机 CPU 降速。action=frames 统计 P95/P99 帧时间与长帧占比并在卡顿时截图；action=throttle 按倍率降低 CPU（rate=1 恢复），传 seconds 则降速后顺带做一次帧统计。',
+      '性能：基线对比、帧稳定性分析、低端机 CPU 降速、CPU 火焰定位。action=frames 统计 P95/P99 帧时间与长帧占比并在卡顿时截图；action=throttle 按倍率降低 CPU（rate=1 恢复），传 seconds 则降速后顺带做一次帧统计；action=profile 采样 seconds 秒给出自耗时 top-N 函数（带 sourceMap 源码行），完整 .cpuprofile 落盘可拖进 Chrome DevTools。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'baseline', 'compare', 'frames', 'throttle'], description: 'get | baseline | compare | frames | throttle，默认 get' },
+        action: { type: 'string', enum: ['get', 'baseline', 'compare', 'frames', 'throttle', 'profile'], description: 'get | baseline | compare | frames | throttle | profile，默认 get' },
         file: { type: 'string', description: '基线文件名（相对 artifacts 目录，不能含 ..），默认 baselines/perf-baseline.json' },
         fpsDropPct: { type: 'number', description: 'FPS 下降判定阈值（%），默认 15' },
         heapGrowPct: { type: 'number', description: '堆内存增长判定阈值（%），默认 30' },
-        seconds: { type: 'number', description: 'frames / throttle 的采样时长（秒），默认 5' },
+        seconds: { type: 'number', description: 'frames / throttle / profile 的采样时长（秒），默认 5' },
         longFrameRatioMax: { type: 'number', description: 'frames：长帧（>33ms）占比上限，默认 0.05' },
         p99MaxMs: { type: 'number', description: 'frames：P99 帧时间上限（毫秒），默认 50' },
-        rate: { type: 'number', description: 'throttle：CPU 降速倍率，低端机常用 4 或 6，1 表示恢复' }
+        rate: { type: 'number', description: 'throttle：CPU 降速倍率，低端机常用 4 或 6，1 表示恢复' },
+        topN: { type: 'number', description: 'profile：返回自耗时前 N 的函数，默认 10' }
       }
     },
     outputSchema: SCHEMA_OBJ,
@@ -1328,6 +1596,15 @@ const TOOLS = [
         const res = await measureFrames(d, { seconds, longFrameRatioMax: args.longFrameRatioMax, p99MaxMs: args.p99MaxMs })
         res.cpuThrottle = await getCpuThrottle(d)
         attachSection('frames', res, res.anomalies)
+        return { content: [jsonText(res)] }
+      }
+      if (action === 'profile') {
+        const seconds = args.seconds === undefined ? 5 : args.seconds
+        const topN = args.topN === undefined ? 10 : args.topN
+        const saveFile = safeWritePath('cpuprofile/cpu-' + stamp() + '.cpuprofile', d.artifactsDir)
+        const res = await profileCpu(d, { seconds, topN, resolver: await getResolver(d).catch(() => null), saveFile })
+        if (!res.ok) throw new Error(res.reason)
+        attachSection('cpuProfile', res, [])
         return { content: [jsonText(res)] }
       }
       if (action === 'throttle') {
@@ -2036,8 +2313,8 @@ const TOOLS = [
             properties: {
               type: {
                 type: 'string',
-                enum: ['screenshot', 'findImage', 'tap', 'longPress', 'drag', 'waitFor', 'assert', 'state', 'eval', 'sleep'],
-                description: 'screenshot | findImage | tap | longPress | drag | waitFor | assert | state | eval | sleep'
+                enum: ['screenshot', 'findImage', 'tap', 'longPress', 'drag', 'waitFor', 'assert', 'state', 'eval', 'sleep', 'nodeFind', 'nodeTap', 'assertNode'],
+                description: 'screenshot | findImage | tap | longPress | drag | waitFor | assert | state | eval | sleep | nodeFind | nodeTap | assertNode'
               },
               as: { type: 'string', description: '把本步结果存为变量，供后续步骤引用（如找图结果 "btn"）' },
               onFail: { type: 'string', enum: ['stop', 'continue', 'skip'], description: '失败处理：stop 停止（默认）| continue 继续 | skip 跳过后续 N 步（见 skip）' },
@@ -2068,7 +2345,13 @@ const TOOLS = [
               toUse: { type: 'string', description: 'drag：终点使用变量坐标' },
               expr: { type: 'string', description: 'waitFor/assert/eval：在游戏上下文求值的表达式；assert 要求返回 true' },
               timeoutMs: { type: 'number', description: 'waitFor：超时毫秒，默认 5000' },
-              message: { type: 'string', description: 'assert：失败时的说明' },
+              message: { type: 'string', description: 'assert/assertNode：失败时的说明' },
+              name: { type: 'string', description: 'nodeFind/nodeTap/assertNode：节点名（包含匹配）' },
+              path: { type: 'string', description: 'nodeFind/nodeTap/assertNode：节点路径（node_find 返回的 path）' },
+              nodeType: { type: 'string', description: 'nodeFind/assertNode：节点语义类型（button/label/sprite…）' },
+              index: { type: 'number', description: 'nodeTap：多匹配时的序号（0 起）' },
+              force: { type: 'boolean', description: 'nodeTap：responsible=false 时强制点击' },
+              minCount: { type: 'number', description: 'assertNode：最少匹配数，默认 1' },
               ms: { type: 'number', description: 'sleep：等待毫秒，默认 500' }
             },
             required: ['type']
@@ -2219,6 +2502,10 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 const ANNOTATIONS = {
   wxgame_attach: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_layout: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  wxgame_node_tree: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  wxgame_node_find: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  wxgame_node_tap: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  wxgame_node_hittest: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_screenshot: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_find_image: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_stitch: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },

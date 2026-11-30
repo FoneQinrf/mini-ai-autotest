@@ -189,4 +189,103 @@ async function getCpuThrottle(driver) {
   }
 }
 
-module.exports = { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle }
+// ---------- CPU Profile：定位长帧对应的 JS 函数（官方云测 CPU Profile 的本地等价物） ----------
+// 采样 → 自耗时 top-N → （可选）经 SourceResolver 反解回源码行；完整 .cpuprofile 落盘，
+// 该文件可直接拖进 Chrome DevTools 的 Performance 面板做火焰图分析
+async function profileCpu(driver, { seconds = 5, topN = 10, resolver = null, saveFile = null } = {}) {
+  const cdp = driver.cdp
+  await cdp.send('Profiler.enable', {}, 5000)
+  try {
+    await cdp.send('Profiler.setSamplingInterval', { interval: 1000 }, 5000) // 1ms 采样，短流程也够用
+  } catch (e) {
+    // 部分内核不支持调间隔，用默认
+  }
+  await cdp.send('Profiler.start', {}, 5000)
+  await new Promise((r) => setTimeout(r, Math.max(1, seconds) * 1000))
+  const r = await cdp.send('Profiler.stop', {}, 15000)
+  const prof = r && r.profile
+  if (!prof || !Array.isArray(prof.nodes) || !prof.samples || !prof.samples.length) {
+    return { ok: false, reason: 'Profiler 未返回采样数据（内核可能不支持 Profiler 域）' }
+  }
+
+  // 自耗时 = 每个样本归属节点的时间片求和；单片超过 100ms 视为空闲挂起，不计入
+  const selfUs = new Map()
+  const deltas = prof.timeDeltas || []
+  let totalMs = 0
+  for (let i = 0; i < prof.samples.length; i++) {
+    const dt = deltas[i] == null ? 0 : Math.min(deltas[i], 100000) // µs，封顶 100ms
+    totalMs += dt / 1000
+    const id = prof.samples[i]
+    selfUs.set(id, (selfUs.get(id) || 0) + dt / 1000)
+  }
+
+  const nodesById = new Map()
+  for (const n of prof.nodes) nodesById.set(n.id, n)
+  // 引擎内部桶（idle/program/GC）不计入 top 榜单，单独汇总：定位业务代码时它们是噪音
+  const BUCKETS = { '(idle)': 'idleMs', '(program)': 'programMs', '(garbage collector)': 'gcMs' }
+  const bucketMs = {}
+  const ranked = [...selfUs.entries()]
+    .filter(([id]) => {
+      const cf = (nodesById.get(id) || {}).callFrame || {}
+      const fn = cf.functionName || ''
+      if (BUCKETS[fn]) {
+        bucketMs[BUCKETS[fn]] = round1((bucketMs[BUCKETS[fn]] || 0) + selfUs.get(id))
+        return false
+      }
+      return true
+    })
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, Math.max(1, topN))
+
+  const top = []
+  for (const [id, ms] of ranked) {
+    const n = nodesById.get(id)
+    const cf = (n && n.callFrame) || {}
+    const fn = cf.functionName || '(anonymous)'
+    const url = cf.url || ''
+    const entry = {
+      fn,
+      file: url || '<anonymous>',
+      line: (cf.lineNumber == null ? 0 : cf.lineNumber) + 1, // callFrame 是 0 基
+      selfMs: round1(ms),
+      selfPct: totalMs > 0 ? Math.round((ms / totalMs) * 1000) / 10 : null
+    }
+    // 反解回源码行：产物带内联 sourceMap 时能定位到原始工程文件
+    if (resolver && url) {
+      try {
+        const res = await resolver.resolveFrame({ url, line: cf.lineNumber || 0, column: cf.columnNumber || 0, functionName: fn })
+        if (res) {
+          entry.sourceFile = res.file
+          entry.sourceLine = res.line
+          entry.mapped = !!res.mapped
+        }
+      } catch (e) {
+        // 反解失败保留引擎坐标
+      }
+    }
+    top.push(entry)
+  }
+
+  const out = {
+    ok: true,
+    seconds: Math.max(1, seconds),
+    samples: prof.samples.length,
+    totalMs: round1(totalMs),
+    ...bucketMs,
+    top
+  }
+
+  if (saveFile) {
+    try {
+      fs.mkdirSync(path.dirname(saveFile), { recursive: true })
+      fs.writeFileSync(saveFile, JSON.stringify(prof))
+      out.profileFile = saveFile
+      out.profileNote = '完整 .cpuprofile 已落盘，可拖进 Chrome DevTools Performance 面板查看火焰图'
+    } catch (e) {
+      // 落盘失败不影响结果
+    }
+  }
+  return out
+}
+
+module.exports = { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle, profileCpu }

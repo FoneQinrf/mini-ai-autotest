@@ -135,17 +135,26 @@ const RENDER_STATS_EXPR = `(() => {
 })()`
 
 // 读取 canvas 尺寸 / 页面内位置 / 像素密度
+// 注意：canvas.width 可能是物理像素（Cocos 等自管 DPR 的引擎），游戏坐标统一取 CSS 逻辑尺寸；
+// rect 的 x/y 缺失（引擎 shim 未实现原点）时 origin=false，触控校准走探针路径
 const LAYOUT_EXPR = `(() => {
   const c = (typeof GameGlobal !== 'undefined' && GameGlobal.canvas) || (typeof canvas !== 'undefined' ? canvas : null)
   if (!c) return JSON.stringify({ ok: false })
   let rect = null
   try { if (c.getBoundingClientRect) rect = c.getBoundingClientRect() } catch (e) {}
   const dpr = typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 0
+  const cssW = rect && Number(rect.width) > 0 ? Number(rect.width) : (Number(c.width) > 0 && dpr > 0 ? c.width / dpr : c.width)
+  const cssH = rect && Number(rect.height) > 0 ? Number(rect.height) : (Number(c.height) > 0 && dpr > 0 ? c.height / dpr : c.height)
+  let x = null, y = null
+  if (rect) {
+    x = rect.x != null ? Number(rect.x) : (rect.left != null ? Number(rect.left) : null)
+    y = rect.y != null ? Number(rect.y) : (rect.top != null ? Number(rect.top) : null)
+  }
   return JSON.stringify({
     ok: true,
-    gameW: c.width,
-    gameH: c.height,
-    rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+    gameW: cssW,
+    gameH: cssH,
+    rect: rect ? { x, y, width: Number(rect.width) || 0, height: Number(rect.height) || 0, origin: x != null && isFinite(x) && isFinite(y) } : null,
     dpr
   })
 })()`
@@ -265,8 +274,8 @@ class GameDriver {
       raw = null
     }
 
-    // 1) 矩形推导（默认路径）
-    if (raw && raw.rect && mode !== 'tap' && x === undefined && y === undefined) {
+    // 1) 矩形推导（默认路径）：要求矩形带有效原点；引擎 shim 缺 x/y（origin=false）时走探针
+    if (raw && raw.rect && raw.rect.origin !== false && mode !== 'tap' && x === undefined && y === undefined) {
       this._offset = { x: raw.rect.x, y: raw.rect.y }
       this._calibration = {
         source: 'rect',
@@ -348,7 +357,9 @@ class GameDriver {
     } catch (e) {
       raw = null
     }
-    const offset = this._offset || FALLBACK_OFFSET
+    // 偏移可能是「rect 无原点」路径留下的 {x:undefined}：非有限值一律回退兜底，避免 NaN 坐标
+    let offset = this._offset || FALLBACK_OFFSET
+    if (!isFinite(offset.x) || !isFinite(offset.y)) offset = FALLBACK_OFFSET
     this._layout = {
       gameW: (raw && raw.gameW) || 414,
       gameH: (raw && raw.gameH) || 736,

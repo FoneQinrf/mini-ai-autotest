@@ -1,6 +1,7 @@
 // 批量脚本：一次调用执行多步「截图 → 找图 → 点击 → 等待 → 断言」，只回传最终结果。
 // 这是省 token 的核心手段：每个动作一次往返时，固定上下文会被重复发送 N 次。
 const fs = require('fs')
+const nodes = require('./nodes')
 
 function stamp(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0')
@@ -116,6 +117,74 @@ async function execStep(driver, step, vars, ctx) {
       return { value: await driver.state(step.expr) }
     case 'eval':
       return { value: await driver.eval(step.expr) }
+    // 节点树步骤：nodeFind 保存的变量带 centerX/centerY，可直接被 tap {use:"变量名"} 引用
+    case 'nodeFind': {
+      if (!step.name && !step.path && !step.nodeType) throw new Error('nodeFind 需要 name / path / nodeType 之一')
+      const meta = await nodes.fetchTree(driver)
+      if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || ''))
+      const flat = nodes.flatten(meta.tree)
+      let picked = []
+      if (step.path) {
+        const exact = flat.filter((n) => n.path === step.path || n.path.replace(/#\d+$/, '') === step.path.replace(/#\d+$/, ''))
+        picked = exact
+      } else {
+        picked = nodes.findNodes(flat, { name: step.name, type: step.nodeType, class: step.class, visible: step.visible, responsible: step.responsible, limit: 50 }).matches
+      }
+      if (!picked.length) throw new Error('节点未找到: ' + (step.path || step.name || step.nodeType))
+      const first = picked[0]
+      return {
+        count: picked.length,
+        source: meta.source,
+        centerX: first.centerX,
+        centerY: first.centerY,
+        x: first.x,
+        y: first.y,
+        matches: picked
+      }
+    }
+    case 'nodeTap': {
+      if (!step.name && !step.path) throw new Error('nodeTap 需要 name 或 path')
+      const meta = await nodes.fetchTree(driver)
+      if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || ''))
+      const flat = nodes.flatten(meta.tree)
+      let picked = []
+      if (step.path) {
+        picked = flat.filter((n) => n.path === step.path || n.path.replace(/#\d+$/, '') === step.path.replace(/#\d+$/, ''))
+      } else {
+        picked = nodes.findNodes(flat, { name: step.name, limit: 50 }).matches
+      }
+      if (!picked.length) throw new Error('节点未找到: ' + (step.path || step.name))
+      if (picked.length > 1 && step.index == null) throw new Error('匹配到 ' + picked.length + ' 个节点，传 index 指定：' + picked.slice(0, 3).map((m) => m.path).join(' | '))
+      const node = picked[step.index || 0]
+      if (node.responsible === false && step.force !== true) {
+        throw new Error('节点 ' + node.path + ' 事件不可触达（被遮挡/不可见），预测点击不生效；force:true 可强制')
+      }
+      const target = nodes.tapTarget(node)
+      await driver.tapGame(target.x, target.y, { holdMs: step.holdMs })
+      return { x: target.x, y: target.y, node: nodes.compactNode(node) }
+    }
+    case 'assertNode': {
+      if (!step.name && !step.path && !step.nodeType) throw new Error('assertNode 需要 name / path / nodeType 之一')
+      const meta = await nodes.fetchTree(driver)
+      if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || ''))
+      const flat = nodes.flatten(meta.tree)
+      let matches
+      if (step.path) {
+        matches = flat.filter((n) => n.path === step.path || n.path.replace(/#\d+$/, '') === step.path.replace(/#\d+$/, ''))
+      } else {
+        matches = nodes.findNodes(flat, { name: step.name, type: step.nodeType, class: step.class, limit: 50 }).matches
+      }
+      const minCount = step.minCount == null ? 1 : step.minCount
+      if (matches.length < minCount) {
+        const err = new Error('节点断言失败: ' + (step.message || step.path || step.name || step.nodeType) + '（期望至少 ' + minCount + ' 个，实际 ' + matches.length + '）')
+        err.state = null
+        throw err
+      }
+      const first = matches[0]
+      if (step.visible === true && !first.visible) throw new Error('节点断言失败: ' + (step.message || first.path) + '（节点不可见）')
+      if (step.responsible === true && !first.responsible) throw new Error('节点断言失败: ' + (step.message || first.path) + '（节点不可触达，可能被遮挡）')
+      return { count: matches.length, node: nodes.compactNode(first) }
+    }
     case 'sleep':
       await sleep(step.ms || 500)
       return { ms: step.ms || 500 }
@@ -136,6 +205,11 @@ function compactResult(step, value) {
   if (step.type === 'findImage') {
     const { grid, ...rest } = value
     return rest
+  }
+  if (step.type === 'nodeFind') {
+    // 变量本体保留完整（含 centerX/centerY 供 use 引用），回传只留首匹配与计数
+    const { matches, ...rest } = value
+    return { ...rest, first: matches && matches[0] ? nodes.compactNode(matches[0]) : null }
   }
   return value
 }
