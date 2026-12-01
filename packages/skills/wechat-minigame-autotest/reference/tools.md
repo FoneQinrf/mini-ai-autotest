@@ -7,7 +7,8 @@
 | 工具 | 作用 |
 | --- | --- |
 | `attach` | 附着模拟器、注入触摸 / 渲染探针。触控映射自动校准：rect 先验（零触摸）+ 首次触摸探针校验，偏差超容差自动拟合仿射（page = m·game + t）并重派发，坐标错误自愈。自动解析被测工程，产物默认写到 `<被测工程>/.wx-autotest/`；可用 `projectRoot` 指定工程、`artifactsDir` 指定产物目录 |
-| `layout` | 画布尺寸、dpr、触控偏移 |
+| `layout` | 画布尺寸、dpr、触控映射（尺寸优先取 `wx.getSystemInfoSync`，不受 webview 几何影响） |
+| `calibrate` | 触控映射读取/设定：`get` 当前仿射与校准状态；`probe` 重跑探针自动校准；`set` 用外部实测样本 `(pageX,pageY,clientX,clientY)` 或直接 `m`/`t` 手动设定（探针失效/特殊布局的兜底）；`reset` 清除后重新自动校准 |
 | `node_tree` | 引擎节点树（官方 engineTest 或运行时注入适配器）；完整树落盘 nodes/，内联裁剪到 depth（默认 3） |
 | `node_find` | 按 `name`（包含或 /正则/i）、`type`、`class`、`visible`、`responsible` 过滤节点，返回带 centerX/centerY 的匹配 |
 | `node_tap` | 按节点 `name` 或 `path` 点击中心；`responsible=false` 默认拒绝（被遮挡点不生效），`force:true` 强制 |

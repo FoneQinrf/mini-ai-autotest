@@ -95,11 +95,11 @@ node server.js
 
 注册后重启客户端会话。
 
-## 工具（39 个）
+## 工具（40 个）
 
 | 类别 | 工具 |
 |---|---|
-| 连接 | `wxgame_attach` `wxgame_layout` |
+| 连接 | `wxgame_attach` `wxgame_layout` `wxgame_calibrate` |
 | 节点树 | `wxgame_node_tree` `wxgame_node_find` `wxgame_node_tap` `wxgame_node_hittest` |
 | 基础动作 | `wxgame_screenshot` `wxgame_stitch` `wxgame_find_image` `wxgame_tap` `wxgame_drag` `wxgame_state` `wxgame_eval` `wxgame_wait_for` `wxgame_assert` `wxgame_run` |
 | 自动化 | `wxgame_autoplay` `wxgame_explore` `wxgame_replay` `wxgame_record` `wxgame_trace` `wxgame_coverage` `wxgame_visual_check` `wxgame_visual_ai` `wxgame_invariants` `wxgame_checkpoint` |

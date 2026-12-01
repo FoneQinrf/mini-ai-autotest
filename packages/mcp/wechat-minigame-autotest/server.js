@@ -4,7 +4,7 @@
 const fs = require('fs')
 const path = require('path')
 const readline = require('readline')
-const { GameDriver, safeWritePath } = require('./lib/driver')
+const { GameDriver, safeWritePath, fitAffine } = require('./lib/driver')
 const { waitForTarget } = require('./lib/cdp')
 const { decode, stitchPngs } = require('./lib/matcher')
 const { runAutoplay } = require('./lib/autoplay')
@@ -35,7 +35,7 @@ const { exportMinigametest, saveExport } = require('./lib/export-test')
 const PROMPTS = require('./lib/prompts')
 
 const SERVER_NAME = 'wechat-minigame-autotest'
-const SERVER_VERSION = '2.2.2'
+const SERVER_VERSION = '2.2.3'
 // 被安装进 node_modules（npx / npm i）时包目录不可靠，产物改写到当前工作目录
 const TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname
 
@@ -628,6 +628,88 @@ const TOOLS = [
       if (!meta.available) throw new Error('节点树不可用：' + (meta.reason || ''))
       const flat = nodes.flatten(meta.tree)
       const out = { ...nodes.hitTest(flat, args.x, args.y), source: meta.source, engine: meta.engine }
+      return { content: [jsonText(out)], structuredContent: out }
+    }
+  },
+  {
+    name: 'wxgame_calibrate',
+    description:
+      '读取/设置触控映射（仿射 page = m·game + t）。action=get 读当前映射与校准状态；action=probe 立即重跑探针自动校准（重装探针 + 派发 2~3 次触摸）；action=set 用实测样本手动设定——探针失效或特殊布局时，用 wxgame_tap {game:false} 派发已知页面坐标、配合外部 CDP 实测 client 坐标，把 (page, client) 样本对喂进来，或直接给 m/t；action=reset 清除映射（下次触摸重新自动校准）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'probe', 'set', 'reset'], description: 'get | probe | set | reset，默认 get' },
+        samples: {
+          type: 'array',
+          description: 'set：实测样本对，至少 2 组且两轴坐标有差异，如 [{pageX:195,pageY:422,clientX:-690,clientY:355}, …]',
+          items: {
+            type: 'object',
+            properties: {
+              pageX: { type: 'number' },
+              pageY: { type: 'number' },
+              clientX: { type: 'number' },
+              clientY: { type: 'number' }
+            },
+            required: ['pageX', 'pageY', 'clientX', 'clientY']
+          }
+        },
+        m: {
+          type: 'object',
+          description: 'set：直接给仿射缩放（page = m·game + t），如 {x:0.94, y:0.94}',
+          properties: { x: { type: 'number' }, y: { type: 'number' } }
+        },
+        t: {
+          type: 'object',
+          description: 'set：直接给仿射平移，如 {x:827, y:88}',
+          properties: { x: { type: 'number' }, y: { type: 'number' } }
+        }
+      }
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        calibrated: { type: 'boolean' }
+      },
+      required: ['calibrated'],
+      additionalProperties: true
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const action = args.action || 'get'
+      if (action === 'get') {
+        const L = await d.layout({ refresh: false })
+        const out = {
+          calibrated: !!(d._calibration && d._calibration.calibrated),
+          transform: { m: { x: L.scaleX, y: L.scaleY }, t: { x: L.offsetX, y: L.offsetY } },
+          calibration: d._calibration || null,
+          canvas: `${L.gameW}x${L.gameH}`,
+          dpr: L.dpr
+        }
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      if (action === 'probe') {
+        const out = await d.calibrate({ mode: 'probe' })
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      if (action === 'reset') {
+        const out = d.resetCalibration()
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      // set：样本拟合或直接给 m/t
+      if (args.m && args.t && isFinite(args.m.x) && isFinite(args.m.y) && isFinite(args.t.x) && isFinite(args.t.y)) {
+        const out = d.setTransform({ mx: args.m.x, my: args.m.y, tx: args.t.x, ty: args.t.y }, { source: 'manual', note: '直接给定的仿射参数' })
+        return { content: [jsonText(out)], structuredContent: out }
+      }
+      const samples = Array.isArray(args.samples) ? args.samples : []
+      if (samples.length < 2) throw new Error('set 需要至少 2 组样本（或直接传 m/t）；样本格式 {pageX,pageY,clientX,clientY}')
+      const pairs = samples.map((s) => ({ page: { x: s.pageX, y: s.pageY }, client: { x: s.clientX, y: s.clientY } }))
+      const fit = fitAffine(pairs[0], pairs[1]) || (pairs[2] ? fitAffine(pairs[0], pairs[2]) : null)
+      if (!fit) throw new Error('样本无法拟合仿射（两组样本的 clientX/clientY 差异过小，请在页面不同区域采样）')
+      const out = d.setTransform(fit, {
+        source: 'manual',
+        samples: pairs,
+        note: '由外部实测样本拟合（page = m·game + t）'
+      })
       return { content: [jsonText(out)], structuredContent: out }
     }
   },
@@ -2527,6 +2609,7 @@ const ANNOTATIONS = {
   wxgame_attach: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_layout: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_node_tree: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  wxgame_calibrate: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_node_find: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   wxgame_node_tap: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   wxgame_node_hittest: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

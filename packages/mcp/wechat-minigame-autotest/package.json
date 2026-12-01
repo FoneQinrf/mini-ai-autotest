@@ -1,6 +1,6 @@
 {
   "name": "wechat-minigame-autotest",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "微信小游戏自动化测试 MCP 服务（模拟器）：截图 / 找图 / 点击 / 状态断言 / 探索式测试 / 异常定位 / 覆盖率 / 性能基线 / 测试报告 / CI",
   "main": "server.js",
   "bin": {

@@ -6491,7 +6491,7 @@ var require_driver = __commonJS({
     var path = require("path");
     var { CdpClient, sleep } = require_cdp();
     var { findTemplate, aHash, resizePng } = require_matcher();
-    var FALLBACK_OFFSET = { x: 26, y: 152 };
+    var FALLBACK_OFFSET = { x: 0, y: 0 };
     var FALLBACK_DPR = 2;
     function fitAffine(s1, s2) {
       const dcx = s2.client.x - s1.client.x;
@@ -6612,25 +6612,32 @@ var require_driver = __commonJS({
   })
 })()`;
     var LAYOUT_EXPR = `(() => {
+  const out = { ok: false }
+  let sys = null
+  try { if (typeof wx !== 'undefined' && wx.getSystemInfoSync) sys = wx.getSystemInfoSync() } catch (e) {}
   const c = (typeof GameGlobal !== 'undefined' && GameGlobal.canvas) || (typeof canvas !== 'undefined' ? canvas : null)
-  if (!c) return JSON.stringify({ ok: false })
   let rect = null
-  try { if (c.getBoundingClientRect) rect = c.getBoundingClientRect() } catch (e) {}
-  const dpr = typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 0
-  const cssW = rect && Number(rect.width) > 0 ? Number(rect.width) : (Number(c.width) > 0 && dpr > 0 ? c.width / dpr : c.width)
-  const cssH = rect && Number(rect.height) > 0 ? Number(rect.height) : (Number(c.height) > 0 && dpr > 0 ? c.height / dpr : c.height)
+  try { if (c && c.getBoundingClientRect) rect = c.getBoundingClientRect() } catch (e) {}
+  const rectW = rect && Number(rect.width) > 0 ? Number(rect.width) : null
+  const rectH = rect && Number(rect.height) > 0 ? Number(rect.height) : null
+  const dpr = (sys && sys.pixelRatio) || (typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 0) || 0
+  // \u5C3A\u5BF8\u4F18\u5148\u7EA7\uFF1AgetSystemInfoSync\uFF08\u7A97\u53E3\u903B\u8F91\u5C3A\u5BF8\uFF0C\u6700\u53EF\u9760\uFF09> rect\uFF08CSS \u5C3A\u5BF8\uFF09> canvas.width/dpr\uFF08\u53EF\u80FD\u7269\u7406\u50CF\u7D20\uFF09
+  const gameW = (sys && sys.windowWidth) || rectW || (c && Number(c.width) > 0 && dpr > 0 ? c.width / dpr : null)
+  const gameH = (sys && sys.windowHeight) || rectH || (c && Number(c.height) > 0 && dpr > 0 ? c.height / dpr : null)
   let x = null, y = null
   if (rect) {
     x = rect.x != null ? Number(rect.x) : (rect.left != null ? Number(rect.left) : null)
     y = rect.y != null ? Number(rect.y) : (rect.top != null ? Number(rect.top) : null)
   }
-  return JSON.stringify({
-    ok: true,
-    gameW: cssW,
-    gameH: cssH,
-    rect: rect ? { x, y, width: Number(rect.width) || 0, height: Number(rect.height) || 0, origin: x != null && isFinite(x) && isFinite(y) } : null,
-    dpr
-  })
+  if (gameW && gameH) {
+    out.ok = true
+    out.gameW = gameW
+    out.gameH = gameH
+    out.dpr = dpr
+    out.source = sys ? 'systemInfo' : 'canvas'
+    out.rect = rect ? { x, y, width: Number(rect.width) || 0, height: Number(rect.height) || 0, origin: x != null && isFinite(x) && isFinite(y) } : null
+  }
+  return JSON.stringify(out)
 })()`;
     var GameDriver = class {
       constructor(opts = {}) {
@@ -6742,6 +6749,7 @@ var require_driver = __commonJS({
       async calibrate({ x, y, mode = "auto", point = null, settleMs = 200 } = {}) {
         this._offset = null;
         this._transform = null;
+        await this.installProbe().catch(() => null);
         let raw = null;
         try {
           raw = JSON.parse(await this.eval(LAYOUT_EXPR));
@@ -6767,31 +6775,48 @@ var require_driver = __commonJS({
           if (s) return setMap(1, 1, point.x - s.client.x, point.y - s.client.y, { source: "tap", samples: [s] });
           return this._fallbackCalibration("\u6307\u5B9A\u70B9\u672A\u83B7\u5F97\u63A2\u9488\u56DE\u4F20");
         }
-        if (raw && raw.rect && raw.rect.origin !== false && mode !== "tap") {
+        if (raw && raw.rect && raw.rect.origin !== false && mode !== "tap" && mode !== "probe") {
           return setMap(1, 1, raw.rect.x, raw.rect.y, {
             source: "rect-unverified",
             rect: raw.rect,
             note: "\u7531 canvas \u9875\u9762\u77E9\u5F62\u63A8\u5BFC\uFF08\u672A\u9A8C\u8BC1\uFF09\uFF1B\u7B2C\u4E00\u6B21\u89E6\u6478\u65F6\u4F1A\u7528\u63A2\u9488\u56DE\u4F20\u81EA\u52A8\u6821\u9A8C\uFF0C\u504F\u5DEE\u8D85\u5BB9\u5DEE\u5C06\u81EA\u52A8\u62DF\u5408\u4EFF\u5C04\u6620\u5C04\u5E76\u91CD\u6D3E\u53D1"
           });
         }
-        const s1 = await this._probeTap(gw * 0.35, gh * 0.35, settleMs);
-        if (s1) {
-          const s2 = await this._probeTap(gw * 0.65, gh * 0.65, settleMs);
-          const fit = s2 ? fitAffine(s1, s2) : null;
+        const anchors = [
+          { x: gw * 0.35, y: gh * 0.35 },
+          { x: gw * 0.65, y: gh * 0.65 },
+          { x: gw * 0.3, y: gh * 0.7 }
+        ];
+        let first = null;
+        for (const a of anchors) {
+          const s = await this._probeTap(a.x, a.y, settleMs);
+          if (!s) continue;
+          if (!first) {
+            first = s;
+            continue;
+          }
+          const fit = fitAffine(first, s);
           if (fit) {
             return setMap(fit.mx, fit.my, fit.tx, fit.ty, {
               source: "probe-affine",
-              samples: [s1, s2],
-              note: "rect \u539F\u70B9\u4E0D\u53EF\u7528\uFF0C\u53CC\u70B9\u63A2\u9488\u62DF\u5408\u4EFF\u5C04\u6620\u5C04"
+              samples: [first, s],
+              note: mode === "probe" ? "\u624B\u52A8\u89E6\u53D1\u7684\u63A2\u9488\u62DF\u5408" : "rect \u539F\u70B9\u4E0D\u53EF\u7528\uFF0C\u63A2\u9488\u62DF\u5408\u4EFF\u5C04\u6620\u5C04"
             });
           }
-          return setMap(1, 1, s1.page.x - s1.client.x, s1.page.y - s1.client.y, {
-            source: "tap",
-            samples: [s1],
-            note: "\u4EFF\u5C04\u62DF\u5408\u5931\u8D25\uFF08\u4E24\u6837\u672C\u5DEE\u5F02\u8FC7\u5C0F\uFF09\uFF0C\u9000\u5316\u4E3A\u504F\u79FB\u6A21\u578B"
-          });
         }
-        return this._fallbackCalibration("\u63A2\u9488\u65E0\u56DE\u4F20");
+        if (first) {
+          this._transform = null;
+          this._offset = null;
+          this._calibration = {
+            source: "heal-failed",
+            calibrated: false,
+            samples: [first],
+            note: '\u63A2\u9488\u53EA\u6709\u5355\u70B9\u56DE\u4F20\uFF0C\u4E0D\u8DB3\u4EE5\u62DF\u5408\u4EFF\u5C04\u3002\u8BF7\u7528 wxgame_calibrate {action:"set", samples:[\u2026]} \u63D0\u4F9B\u4E24\u7EC4\u4EE5\u4E0A (page, client) \u5B9E\u6D4B\u6837\u672C'
+          };
+          this._layout = null;
+          return this._calibration;
+        }
+        return this._fallbackCalibration("\u63A2\u9488\u65E0\u56DE\u4F20\uFF08\u5DF2\u91CD\u88C5\u63A2\u9488\u540E\u4ECD\u65E0\u54CD\u5E94\uFF09");
       }
       _fallbackCalibration(note) {
         this._transform = { mx: 1, my: 1, tx: FALLBACK_OFFSET.x, ty: FALLBACK_OFFSET.y };
@@ -6801,10 +6826,32 @@ var require_driver = __commonJS({
           calibrated: false,
           scale: { x: 1, y: 1 },
           offset: { ...FALLBACK_OFFSET },
-          note: note + "\uFF0C\u6682\u7528\u515C\u5E95\u504F\u79FB\uFF1B\u53EF\u663E\u5F0F wxgame_attach {calibratePoint:{x,y}} \u91CD\u8BD5"
+          note: note + '\uFF0C\u6682\u6309\u6052\u7B49\u6620\u5C04\uFF08\u5047\u8BBE\u753B\u5E03\u94FA\u6EE1\u9875\u9762\uFF09\u3002\u53EF\u7528 wxgame_calibrate {action:"probe"} \u91CD\u8BD5\uFF0C\u6216 {action:"set"} \u7528\u5916\u90E8\u5B9E\u6D4B\u6837\u672C\u624B\u52A8\u8BBE\u5B9A'
         };
         this._layout = null;
         return this._calibration;
+      }
+      // 手动设定仿射映射（外部实测样本拟合或直接给 m/t）；reset 清除后下次触摸重新自动校准
+      setTransform({ mx, my, tx, ty }, meta = {}) {
+        if (![mx, my, tx, ty].every((v) => isFinite(v))) throw new Error("\u4EFF\u5C04\u53C2\u6570\u5FC5\u987B\u662F\u6709\u9650\u6570\u5B57");
+        this._transform = { mx, my, tx, ty };
+        this._offset = { x: tx, y: ty };
+        this._layout = null;
+        this._calibration = {
+          calibrated: true,
+          source: meta.source || "manual",
+          scale: { x: mx, y: my },
+          offset: { x: tx, y: ty },
+          ...meta
+        };
+        return this._calibration;
+      }
+      resetCalibration() {
+        this._transform = null;
+        this._offset = null;
+        this._calibration = null;
+        this._layout = null;
+        return { ok: true, reset: true };
       }
       // 首次动作前自动确保已校准；rect 先验不产生触摸，可安全地隐式调用
       async ensureCalibrated(opts = {}) {
@@ -6828,6 +6875,7 @@ var require_driver = __commonJS({
       //      | false（探针无回传，不再重试）
       async _healMapping(s1, gx, gy, settleMs = 200) {
         if (!s1) {
+          await this.installProbe().catch(() => null);
           if (this._calibration) this._calibration.source = "rect-noecho";
           return false;
         }
@@ -6841,13 +6889,16 @@ var require_driver = __commonJS({
           this._calibration.error = { x: Math.round(dx * 10) / 10, y: Math.round(dy * 10) / 10 };
           return "ok";
         }
-        const p2 = {
-          x: s1.page.x >= 260 ? s1.page.x - 200 : s1.page.x + 200,
-          y: s1.page.y >= 260 ? s1.page.y - 200 : s1.page.y + 200
-        };
-        const s2 = await this._probeTap(Math.max(20, p2.x), Math.max(20, p2.y), settleMs);
-        const fit = s2 ? fitAffine(s1, s2) : null;
-        if (fit) {
+        const anchors = [
+          { x: s1.page.x >= 260 ? s1.page.x - 200 : s1.page.x + 200, y: s1.page.y >= 260 ? s1.page.y - 200 : s1.page.y + 200 },
+          { x: Math.max(30, s1.page.x - 120), y: Math.max(30, s1.page.y + 150) },
+          { x: Math.max(30, s1.page.x + 150), y: Math.max(30, s1.page.y - 120) }
+        ];
+        for (const p2 of anchors) {
+          const s2 = await this._probeTap(Math.max(20, p2.x), Math.max(20, p2.y), settleMs);
+          if (!s2) continue;
+          const fit = fitAffine(s1, s2);
+          if (!fit) continue;
           this._transform = { ...fit };
           this._offset = { x: fit.tx, y: fit.ty };
           this._layout = null;
@@ -6861,17 +6912,14 @@ var require_driver = __commonJS({
           };
           return "refit";
         }
-        this._transform = { mx: 1, my: 1, tx: s1.page.x - s1.client.x, ty: s1.page.y - s1.client.y };
-        this._offset = { x: this._transform.tx, y: this._transform.ty };
-        this._layout = null;
         this._calibration = {
-          calibrated: true,
-          source: "tap",
-          offset: { ...this._offset },
+          ...this._calibration || {},
+          source: "heal-failed",
+          calibrated: false,
           samples: [s1],
-          note: "\u4EFF\u5C04\u62DF\u5408\u5931\u8D25\uFF0C\u6309\u63A2\u9488\u91C7\u6837\u9000\u5316\u4E3A\u504F\u79FB\u6A21\u578B"
+          note: '\u4EFF\u5C04\u62DF\u5408\u5931\u8D25\uFF08\u63A2\u9488\u56DE\u4F20\u5DEE\u5F02\u8FC7\u5C0F\u6216\u65E0\u56DE\u4F20\uFF09\uFF0C\u5DF2\u4FDD\u6301\u539F\u6620\u5C04\u672A\u7EA0\u6B63\u3002\u8BF7\u7528 wxgame_calibrate {action:"probe"} \u91CD\u8BD5\uFF0C\u6216\u7528\u5916\u90E8\u5B9E\u6D4B\u6837\u672C {action:"set", samples:[\u2026]} \u624B\u52A8\u8BBE\u5B9A'
         };
-        return "offset";
+        return "failed";
       }
       // drag/longPress 首次派发前的映射纠错（用画布中心做一次探测，不重派发探测点）
       async ensureTapMapping() {
@@ -6936,7 +6984,7 @@ var require_driver = __commonJS({
         }
         const s1 = await this._probeTap(p.x, p.y, 200, opts);
         const healed = await this._healMapping(s1, gx, gy);
-        if (healed === "refit" || healed === "offset") {
+        if (healed === "refit") {
           const p2 = this.gameToPage(gx, gy);
           await this.tap(p2.x, p2.y, opts);
         }
@@ -7034,7 +7082,7 @@ var require_driver = __commonJS({
         return value;
       }
     }
-    module2.exports = { GameDriver, sleep, FALLBACK_OFFSET, parseMaybeJSON, safeWritePath };
+    module2.exports = { GameDriver, sleep, FALLBACK_OFFSET, parseMaybeJSON, safeWritePath, fitAffine };
   }
 });
 
@@ -15967,7 +16015,7 @@ var require_server = __commonJS({
     var fs = require("fs");
     var path = require("path");
     var readline = require("readline");
-    var { GameDriver, safeWritePath } = require_driver();
+    var { GameDriver, safeWritePath, fitAffine } = require_driver();
     var { waitForTarget } = require_cdp();
     var { decode, stitchPngs } = require_matcher();
     var { runAutoplay } = require_autoplay();
@@ -15997,7 +16045,7 @@ var require_server = __commonJS({
     var { exportMinigametest, saveExport } = require_export_test();
     var PROMPTS = require_prompts();
     var SERVER_NAME = "wechat-minigame-autotest";
-    var SERVER_VERSION = "2.2.2";
+    var SERVER_VERSION = "2.2.3";
     var TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname;
     var driver = null;
     var tracer = null;
@@ -16542,6 +16590,86 @@ var require_server = __commonJS({
           if (!meta.available) throw new Error("\u8282\u70B9\u6811\u4E0D\u53EF\u7528\uFF1A" + (meta.reason || ""));
           const flat = nodes.flatten(meta.tree);
           const out = { ...nodes.hitTest(flat, args.x, args.y), source: meta.source, engine: meta.engine };
+          return { content: [jsonText(out)], structuredContent: out };
+        }
+      },
+      {
+        name: "wxgame_calibrate",
+        description: "\u8BFB\u53D6/\u8BBE\u7F6E\u89E6\u63A7\u6620\u5C04\uFF08\u4EFF\u5C04 page = m\xB7game + t\uFF09\u3002action=get \u8BFB\u5F53\u524D\u6620\u5C04\u4E0E\u6821\u51C6\u72B6\u6001\uFF1Baction=probe \u7ACB\u5373\u91CD\u8DD1\u63A2\u9488\u81EA\u52A8\u6821\u51C6\uFF08\u91CD\u88C5\u63A2\u9488 + \u6D3E\u53D1 2~3 \u6B21\u89E6\u6478\uFF09\uFF1Baction=set \u7528\u5B9E\u6D4B\u6837\u672C\u624B\u52A8\u8BBE\u5B9A\u2014\u2014\u63A2\u9488\u5931\u6548\u6216\u7279\u6B8A\u5E03\u5C40\u65F6\uFF0C\u7528 wxgame_tap {game:false} \u6D3E\u53D1\u5DF2\u77E5\u9875\u9762\u5750\u6807\u3001\u914D\u5408\u5916\u90E8 CDP \u5B9E\u6D4B client \u5750\u6807\uFF0C\u628A (page, client) \u6837\u672C\u5BF9\u5582\u8FDB\u6765\uFF0C\u6216\u76F4\u63A5\u7ED9 m/t\uFF1Baction=reset \u6E05\u9664\u6620\u5C04\uFF08\u4E0B\u6B21\u89E6\u6478\u91CD\u65B0\u81EA\u52A8\u6821\u51C6\uFF09\u3002",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["get", "probe", "set", "reset"], description: "get | probe | set | reset\uFF0C\u9ED8\u8BA4 get" },
+            samples: {
+              type: "array",
+              description: "set\uFF1A\u5B9E\u6D4B\u6837\u672C\u5BF9\uFF0C\u81F3\u5C11 2 \u7EC4\u4E14\u4E24\u8F74\u5750\u6807\u6709\u5DEE\u5F02\uFF0C\u5982 [{pageX:195,pageY:422,clientX:-690,clientY:355}, \u2026]",
+              items: {
+                type: "object",
+                properties: {
+                  pageX: { type: "number" },
+                  pageY: { type: "number" },
+                  clientX: { type: "number" },
+                  clientY: { type: "number" }
+                },
+                required: ["pageX", "pageY", "clientX", "clientY"]
+              }
+            },
+            m: {
+              type: "object",
+              description: "set\uFF1A\u76F4\u63A5\u7ED9\u4EFF\u5C04\u7F29\u653E\uFF08page = m\xB7game + t\uFF09\uFF0C\u5982 {x:0.94, y:0.94}",
+              properties: { x: { type: "number" }, y: { type: "number" } }
+            },
+            t: {
+              type: "object",
+              description: "set\uFF1A\u76F4\u63A5\u7ED9\u4EFF\u5C04\u5E73\u79FB\uFF0C\u5982 {x:827, y:88}",
+              properties: { x: { type: "number" }, y: { type: "number" } }
+            }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            calibrated: { type: "boolean" }
+          },
+          required: ["calibrated"],
+          additionalProperties: true
+        },
+        handler: async (args) => {
+          const d = await ensureDriver();
+          const action = args.action || "get";
+          if (action === "get") {
+            const L = await d.layout({ refresh: false });
+            const out2 = {
+              calibrated: !!(d._calibration && d._calibration.calibrated),
+              transform: { m: { x: L.scaleX, y: L.scaleY }, t: { x: L.offsetX, y: L.offsetY } },
+              calibration: d._calibration || null,
+              canvas: `${L.gameW}x${L.gameH}`,
+              dpr: L.dpr
+            };
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          if (action === "probe") {
+            const out2 = await d.calibrate({ mode: "probe" });
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          if (action === "reset") {
+            const out2 = d.resetCalibration();
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          if (args.m && args.t && isFinite(args.m.x) && isFinite(args.m.y) && isFinite(args.t.x) && isFinite(args.t.y)) {
+            const out2 = d.setTransform({ mx: args.m.x, my: args.m.y, tx: args.t.x, ty: args.t.y }, { source: "manual", note: "\u76F4\u63A5\u7ED9\u5B9A\u7684\u4EFF\u5C04\u53C2\u6570" });
+            return { content: [jsonText(out2)], structuredContent: out2 };
+          }
+          const samples = Array.isArray(args.samples) ? args.samples : [];
+          if (samples.length < 2) throw new Error("set \u9700\u8981\u81F3\u5C11 2 \u7EC4\u6837\u672C\uFF08\u6216\u76F4\u63A5\u4F20 m/t\uFF09\uFF1B\u6837\u672C\u683C\u5F0F {pageX,pageY,clientX,clientY}");
+          const pairs = samples.map((s) => ({ page: { x: s.pageX, y: s.pageY }, client: { x: s.clientX, y: s.clientY } }));
+          const fit = fitAffine(pairs[0], pairs[1]) || (pairs[2] ? fitAffine(pairs[0], pairs[2]) : null);
+          if (!fit) throw new Error("\u6837\u672C\u65E0\u6CD5\u62DF\u5408\u4EFF\u5C04\uFF08\u4E24\u7EC4\u6837\u672C\u7684 clientX/clientY \u5DEE\u5F02\u8FC7\u5C0F\uFF0C\u8BF7\u5728\u9875\u9762\u4E0D\u540C\u533A\u57DF\u91C7\u6837\uFF09");
+          const out = d.setTransform(fit, {
+            source: "manual",
+            samples: pairs,
+            note: "\u7531\u5916\u90E8\u5B9E\u6D4B\u6837\u672C\u62DF\u5408\uFF08page = m\xB7game + t\uFF09"
+          });
           return { content: [jsonText(out)], structuredContent: out };
         }
       },
@@ -18385,6 +18513,7 @@ var require_server = __commonJS({
       wxgame_attach: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_layout: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_node_tree: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      wxgame_calibrate: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       wxgame_node_find: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       wxgame_node_tap: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       wxgame_node_hittest: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

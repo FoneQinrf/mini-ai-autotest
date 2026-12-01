@@ -120,13 +120,14 @@ async function main() {
       'wxgame_node_find',
       'wxgame_node_tap',
       'wxgame_node_hittest',
+      'wxgame_calibrate',
       'wxgame_record',
       'wxgame_export_minigametest'
     ]
     const missing = need.filter((n) => !names.includes(n))
     check(
       'tools/list 工具齐全',
-      missing.length === 0 && names.length === 39,
+      missing.length === 0 && names.length === 40,
       `${names.length} 个${missing.length ? '，缺: ' + missing.join(',') : ''}`
     )
 
