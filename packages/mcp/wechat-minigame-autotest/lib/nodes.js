@@ -41,6 +41,8 @@ const PROBE_EXPR = `(() => {
   try { engines.cocos = (typeof cc !== 'undefined' && cc && cc.director && cc.director.getScene) ? (cc.ENGINE_VERSION || (cc.director.root ? '3.x' : '2.x')) : null } catch (e) { engines.cocos = null }
   try { engines.laya = (typeof Laya !== 'undefined' && Laya && Laya.stage) ? (Laya.version || (Laya.Laya ? '2.x' : '1.x')) : null } catch (e) { engines.laya = null }
   try { engines.egret = (typeof egret !== 'undefined' && egret && egret.MainContext && egret.MainContext.instance && egret.MainContext.instance.stage) ? egret.Version || 'egret' : null } catch (e) { engines.egret = null }
+  // 开发者工具会给每个游戏页注入一份不完整的全局 PIXI（没有 Application），只有带 Application 的才算识别到 Pixi
+  try { const P = (typeof PIXI !== 'undefined' && PIXI && PIXI.Application && PIXI) || (GameGlobal.PIXI && GameGlobal.PIXI.Application && GameGlobal.PIXI); engines.pixi = P ? 'v' + P.VERSION : null } catch (e) { engines.pixi = null }
   out.engines = engines
   return JSON.stringify(out)
 })()`
@@ -212,16 +214,88 @@ const ADAPTER_EXPR = `(() => {
     return conv(stage, 0)
   }
 
+  // PixiJS：根节点依次取 调用方传入的表达式（应用或舞台）→ 全局下带 stage 的应用实例（如 GameGlobal.app）。
+  // getBounds() 给出世界坐标（屏幕单位），可见性要综合自身与祖先，可交互看 eventMode / interactive
+  const pixiTree = () => {
+    const P = (typeof PIXI !== 'undefined' && PIXI) ? PIXI : (G && G.PIXI) || null
+    if (!P || !P.Container) return null
+    const isC = (o) => { try { return o instanceof P.Container } catch (e) { return false } }
+    let root = null
+    let app = null
+    const custom = (() => { try { return (\${__PIXI_EXPR__}) } catch (e) { return null } })()
+    if (custom && isC(custom.stage)) { root = custom.stage; app = custom }
+    else if (isC(custom)) { root = custom }
+    if (!root) {
+      const bases = [G, typeof globalThis !== 'undefined' ? globalThis : null]
+      for (const base of bases) {
+        if (!base) continue
+        let keys = []
+        try { keys = Object.keys(base) } catch (e) {}
+        for (const k of keys) {
+          let v = null
+          try { v = base[k] } catch (e) {}
+          if (v && typeof v === 'object' && isC(v.stage) && (v.renderer || v.ticker)) { root = v.stage; app = v; break }
+        }
+        if (root) break
+      }
+    }
+    if (!root) return null
+    // 舞台坐标与屏幕一致，这里只吸收画布 CSS 尺寸与应用逻辑宽度之间的缩放
+    const s = cssScaleOf(app && app.screen ? Number(app.screen.width) || 0 : 0)
+    const chainVisible = (o) => {
+      for (let p = o; p; p = p.parent) { if (p.visible === false || p.renderable === false) return false }
+      return true
+    }
+    const rectOf = (o) => {
+      try {
+        const b = o.getBounds()
+        if (b && isFinite(b.width) && isFinite(b.height) && (b.width > 0 || b.height > 0)) return [b.x * s, b.y * s, b.width * s, b.height * s]
+      } catch (e) {}
+      return null
+    }
+    const conv = (o, depth) => {
+      if (!o || budget <= 0 || depth > ${MAX_DEPTH}) return null
+      budget--
+      // 压缩后的 Pixi 类名不可读，按基类判断类型
+      const isText = (P.Text && o instanceof P.Text) || (P.BitmapText && o instanceof P.BitmapText)
+      const isGraphics = P.Graphics && o instanceof P.Graphics
+      const isSprite = P.Sprite && o instanceof P.Sprite
+      const kind = isText ? 'Text' : isGraphics ? 'Graphics' : isSprite ? 'Sprite' : 'Container'
+      const interactive = o.eventMode === 'static' || o.eventMode === 'dynamic' || o.interactive === true
+      const visible = chainVisible(o)
+      return {
+        name: o.name || o.label || '',
+        class: kind,
+        position: rectOf(o),
+        eventList: null,
+        responsible: visible && interactive,
+        visible,
+        type: kind === 'Text' ? 'label' : interactive ? 'button' : (pickType([kind]) || 'container'),
+        maskRect: null,
+        children: (o.children || []).map((c) => conv(c, depth + 1)).filter(Boolean)
+      }
+    }
+    return conv(root, 0)
+  }
+
   let engine = null, tree = null
   if (typeof cc !== 'undefined' && cc && cc.director) { engine = 'cocos'; tree = cocosTree() }
   if (!tree && typeof Laya !== 'undefined' && Laya && Laya.stage) { engine = 'laya'; tree = layaTree() }
   if (!tree && typeof egret !== 'undefined' && egret && egret.MainContext) { engine = 'egret'; tree = egretTree() }
-  if (!tree) return JSON.stringify({ ok: false, reason: '未识别到 Cocos / Laya / Egret 引擎，无法生成节点树' })
+  if (!tree) { const t = pixiTree(); if (t) { engine = 'pixi'; tree = t } }
+  if (!tree) return JSON.stringify({ ok: false, reason: '未识别到 Cocos / Laya / Egret / Pixi 引擎，无法生成节点树' + (typeof PIXI !== 'undefined' && PIXI ? '（已检测到 PIXI，但没找到带 stage 的应用实例，可用 pixiExpr 指定，如 "GameGlobal.app" 或 "GameGlobal.app.stage"）' : '') })
   if (engine) {
     G.__autoTestNodeAdapter = { engine, at: Date.now(), nodes: ${MAX_NODES} - budget }
   }
   return JSON.stringify({ ok: true, engine, tree, nodes: ${MAX_NODES} - budget })
 })()`
+
+// ADAPTER_EXPR 里的 Pixi 根节点表达式占位，由 adapterExpr 按调用方传入的 pixiExpr 填入。
+// 小游戏环境里 eval / Function 被改写，表达式只能拼进求值文本
+function adapterExpr(pixiExpr) {
+  const text = pixiExpr ? '(' + String(pixiExpr) + ')' : 'null'
+  return ADAPTER_EXPR.replace('${__PIXI_EXPR__}', () => text)
+}
 
 // ---------- 页面内：读树（优先官方 engineTest，缺时走注入适配器） ----------
 const READ_TREE_EXPR = `(() => {
@@ -249,7 +323,7 @@ async function fetchTree(driver, { inject = true } = {}) {
     return { available: true, source: 'engine', engine: raw.engine || 'engineTest', tree: raw.tree }
   }
   if (!inject) return { available: false, source: null, engine: detectEngineFrom(raw), tree: null }
-  const injected = parseMaybeJSON(await driver.eval(ADAPTER_EXPR))
+  const injected = parseMaybeJSON(await driver.eval(adapterExpr(driver.pixiExpr)))
   if (injected && injected.ok && injected.tree) {
     return { available: true, source: 'injected-' + injected.engine, engine: injected.engine, tree: injected.tree }
   }
@@ -390,6 +464,7 @@ function saveTree(driver, meta, tree) {
     fs.mkdirSync(dir, { recursive: true })
     const file = path.join(dir, 'tree-' + stamp() + '.json')
     fs.writeFileSync(file, JSON.stringify({ ...meta, tree }, null, 2))
+    if (typeof driver.noteProjectWrite === 'function') driver.noteProjectWrite(file)
     return file
   } catch (e) {
     return null

@@ -98,7 +98,10 @@ class CoverageCollector {
           execLines: new Set(),
           coveredLines: new Set(),
           uncoveredSet: new Set(),
-          uncoveredFunctions: []
+          uncoveredFunctions: [],
+          totalBranches: 0,
+          coveredBranches: 0,
+          partialBranches: []
         })
       }
       return files.get(file)
@@ -106,6 +109,8 @@ class CoverageCollector {
 
     let totalFunctions = 0
     let coveredFunctions = 0
+    let totalBranches = 0
+    let coveredBranches = 0
 
     // 优先只看带 sourceMap 的工程脚本；若整轮都没有 map，则退化为排除调试器内部脚本
     const hasAnyMap = cap.result.some((item) => {
@@ -169,6 +174,36 @@ class CoverageCollector {
             }
           }
         }
+
+        // 分支：ranges[0] 是整个函数，其余每一层嵌套区间算一个分支结果。
+        // count 为 0 表示没走过；大于 0 但小于父区间的次数，说明父区间有些执行没进这个分支（另一条路径也走过）
+        const rawRanges = fn.ranges || []
+        if (rawRanges.length > 1) {
+          const span = (x) => (x.endOffset || 0) - (x.startOffset || 0)
+          for (let bi = 1; bi < rawRanges.length; bi++) {
+            const r = rawRanges[bi]
+            let parent = null
+            for (let pj = 0; pj < rawRanges.length; pj++) {
+              const p = rawRanges[pj]
+              if (pj !== bi && p.startOffset <= r.startOffset && p.endOffset >= r.endOffset && (!parent || span(p) < span(parent))) parent = p
+            }
+            const status = (r.count || 0) === 0 ? 'untaken' : parent && r.count < parent.count ? 'partial' : 'taken'
+            agg.totalBranches += 1
+            if (status === 'taken') {
+              agg.coveredBranches += 1
+            } else {
+              const a = await this._mapOffset(script, r.startOffset || 0)
+              agg.partialBranches.push({
+                status,
+                line: a ? a.line : 0,
+                column: a ? a.column : 0,
+                count: r.count || 0,
+                parentCount: parent ? parent.count || 0 : null,
+                fn: fn.functionName || '(anonymous)'
+              })
+            }
+          }
+        }
       }
     }
 
@@ -185,6 +220,10 @@ class CoverageCollector {
         executableLines: exec,
         coveredLines: cov,
         linePct: pct(cov, exec),
+        totalBranches: agg.totalBranches,
+        coveredBranches: agg.coveredBranches,
+        branchPct: pct(agg.coveredBranches, agg.totalBranches),
+        partialBranches: agg.partialBranches.sort((a, b) => a.line - b.line || a.column - b.column).slice(0, 30),
         uncoveredFunctions: agg.uncoveredFunctions
           .sort((a, b) => a.line - b.line)
           .slice(0, 30)
@@ -199,10 +238,15 @@ class CoverageCollector {
 
     let execLines = 0
     let coveredLines = 0
+    const partialBranches = []
     for (const agg of files.values()) {
       execLines += agg.execLines.size
       coveredLines += agg.coveredLines.size
+      totalBranches += agg.totalBranches
+      coveredBranches += agg.coveredBranches
+      for (const b of agg.partialBranches) partialBranches.push({ file: agg.file, ...b })
     }
+    partialBranches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column)
 
     const summary = {
       capturedAt: new Date().toISOString(),
@@ -214,9 +258,13 @@ class CoverageCollector {
         functionPct: pct(coveredFunctions, totalFunctions),
         executableLines: execLines,
         coveredLines,
-        linePct: pct(coveredLines, execLines)
+        linePct: pct(coveredLines, execLines),
+        totalBranches,
+        coveredBranches,
+        branchPct: pct(coveredBranches, totalBranches)
       },
-      uncoveredFunctions: uncoveredFunctions.slice(0, 60)
+      uncoveredFunctions: uncoveredFunctions.slice(0, 60),
+      partialBranches: partialBranches.slice(0, 60)
     }
     this.lastSummary = summary
     return summary
@@ -249,7 +297,7 @@ function pct(a, b) {
 }
 
 function emptyTotals() {
-  return { totalFunctions: 0, coveredFunctions: 0, functionPct: 0, executableLines: 0, coveredLines: 0, linePct: 0 }
+  return { totalFunctions: 0, coveredFunctions: 0, functionPct: 0, executableLines: 0, coveredLines: 0, linePct: 0, totalBranches: 0, coveredBranches: 0, branchPct: 0 }
 }
 
 module.exports = { CoverageCollector }

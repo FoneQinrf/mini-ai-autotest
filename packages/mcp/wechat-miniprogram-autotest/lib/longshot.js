@@ -17,9 +17,8 @@
 // 首段再用 automator 整屏截图做「页面是否真没内容」的判别（防误报）。
 // 限制：只覆盖页面级滚动；scroll-view 组件内部滚动的内容不会因撑高视口而渲染出来。
 const fs = require('fs')
-const http = require('http')
 const path = require('path')
-const WebSocket = require('ws')
+const { Cdp, getJson } = require('./cdp')
 const { PNG } = require('pngjs')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -46,56 +45,9 @@ function pngSize(buf) {
   return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
 }
 
-function getJson(url, timeoutMs = 5000) {
-  return new Promise((res, rej) => {
-    const req = http.get(url, (r) => {
-      let s = ''
-      r.setEncoding('utf8')
-      r.on('data', (d) => (s += d))
-      r.on('end', () => { try { res(JSON.parse(s)) } catch (e) { rej(new Error('调试端口返回异常数据')) } })
-    })
-    req.on('error', rej)
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')))
-  })
-}
-
 const NO_DEBUG = (port) => `连不上开发者工具的远程调试端口 127.0.0.1:${port}，fullPage 整页截图依赖它：先完全退出微信开发者工具，再用调试模式启动：
 open -a wechatwebdevtools --args --remote-debugging-port=${port}
 普通截图（不带 fullPage）不受影响。`
-
-class Ws {
-  constructor(url) {
-    this.ws = new WebSocket(url, { perMessageDeflate: false, maxPayload: 128 * 1024 * 1024 })
-    this.seq = 0
-    this.pending = new Map()
-  }
-  connect(timeoutMs = 10000) {
-    return new Promise((res, rej) => {
-      const t = setTimeout(() => rej(new Error('连接调试目标超时')), timeoutMs)
-      this.ws.once('open', () => { clearTimeout(t); res() })
-      this.ws.once('error', (e) => { clearTimeout(t); rej(new Error('连接调试目标失败: ' + e.message)) })
-      this.ws.on('message', (d) => {
-        let m
-        try { m = JSON.parse(d) } catch (e) { return }
-        if (m.id && this.pending.has(m.id)) {
-          const p = this.pending.get(m.id)
-          this.pending.delete(m.id)
-          clearTimeout(p.t)
-          m.error ? p.rej(new Error(m.error.message)) : p.res(m.result)
-        }
-      })
-    })
-  }
-  send(method, params = {}, timeoutMs = 25000) {
-    const id = ++this.seq
-    return new Promise((res, rej) => {
-      const t = setTimeout(() => { this.pending.delete(id); rej(new Error(method + ' 超时')) }, timeoutMs)
-      this.pending.set(id, { res, rej, t })
-      this.ws.send(JSON.stringify({ id, method, params }), (e) => { if (e) { clearTimeout(t); this.pending.delete(id); rej(e) } })
-    })
-  }
-  close() { try { this.ws.close() } catch (e) { /* 忽略 */ } }
-}
 
 // 区域内容统计：任一通道比纯白低 >12 的像素数（真实内容/彩色背景）。
 // 空白截图自带 ~8% 的近白噪声（244~254），容差 12 恰好滤掉；文字/边框/灰色背景都能计入
@@ -150,8 +102,8 @@ class LongShot {
     try { targets = await getJson(`http://127.0.0.1:${this.port}/json`) } catch (e) { throw new Error(NO_DEBUG(this.port)) }
     const proj = targets.find((t) => t.type === 'page' && /electron-project\.html/.test(t.url) && safeDecode(t.url).includes(this.ideProject))
     if (!proj) throw new Error('调试端口里没找到本项目的工程窗口目标（electron-project.html）。请确认开发者工具正打开该工程')
-    const win = new Ws(proj.webSocketDebuggerUrl)
-    await win.connect()
+    const win = new Cdp()
+    await win.connect({ url: proj.webSocketDebuggerUrl })
     const evW = async (expr) => (await win.send('Runtime.evaluate', { expression: expr, returnByValue: true })).result.value
     const resetScroll = () => evW(`document.documentElement.scrollTop = 0; document.body.scrollTop = 0; 'ok'`)
     const captureWin = async () => PNG.sync.read(Buffer.from((await win.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'))
@@ -202,8 +154,8 @@ class LongShot {
       }
 
       // ---- 连接页面渲染层（几何与滚动复位）----
-      page = new Ws(pfUrl)
-      await page.connect()
+      page = new Cdp()
+      await page.connect({ url: pfUrl })
       const evP = async (expr) => (await page.send('Runtime.evaluate', { expression: expr, returnByValue: true })).result.value
       const WFIND = wvExpr(pagePath)
 

@@ -66,6 +66,8 @@ const INSTALL_WXAPI = (spec) => `(() => {
       if (S.calls.length > 200) S.calls.shift()
       if (spec.fakeAd) { rec.result = 'fakeAd'; return fakeAd() }
       if (mode === 'throw') { rec.result = 'throw'; throw new Error(errMsg) }
+      // 同步返回指定值（用于 getBatteryInfoSync 这类必须同步给结果的 API）
+      if (mode === 'value') { rec.result = 'value'; return spec.value }
       const ok = mode === 'success'
       const finish = () => {
         if (ok && typeof opts.success === 'function') { try { opts.success(okData) } catch (e) {} }
@@ -317,11 +319,65 @@ const STORAGE_EXPR = (spec) => `(() => {
 // 节点侧保存的最近一次存储备份（备份文件同时落盘）
 let lastBackup = null
 
+// 读取一份备份文件（JSON 对象）。不传 file 时取 traces 下最新的一份
+function readBackupFile(file) {
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('备份文件不是存档对象: ' + file)
+  return data
+}
+
+function latestBackupFile(artifactsDir) {
+  const dir = path.join(artifactsDir, 'traces')
+  if (!fs.existsSync(dir)) return null
+  const list = fs.readdirSync(dir).filter((f) => /^storage-backup-.*\.json$/.test(f)).sort()
+  return list.length ? path.join(dir, list[list.length - 1]) : null
+}
+
+// 设备类 API 的模拟规格：返回若干份补丁规格（同步接口用 value，回调/Promise 接口用 success）
+// 电量：level 0-100、charging；定位：经纬度；网络：wifi | 2g | 3g | 4g | 5g | none | unknown
+function deviceSpec(kind, args = {}) {
+  if (kind === 'battery') {
+    const level = Math.max(0, Math.min(100, Number(args.level == null ? 20 : args.level)))
+    const isCharging = args.charging === true
+    return [
+      { apis: ['getBatteryInfoSync'], mode: 'value', value: { level, isCharging } },
+      { apis: ['getBatteryInfo'], mode: 'success', successData: { level, isCharging, errMsg: 'getBatteryInfo:ok' } }
+    ]
+  }
+  if (kind === 'location') {
+    const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d)
+    return [
+      {
+        apis: ['getLocation'],
+        mode: 'success',
+        successData: {
+          latitude: num(args.latitude, 31.2304),
+          longitude: num(args.longitude, 121.4737),
+          speed: num(args.speed, 0),
+          accuracy: num(args.accuracy, 30),
+          altitude: 0,
+          verticalAccuracy: 0,
+          horizontalAccuracy: num(args.accuracy, 30),
+          errMsg: 'getLocation:ok'
+        }
+      }
+    ]
+  }
+  if (kind === 'network') {
+    const type = ['wifi', '2g', '3g', '4g', '5g', 'none', 'unknown'].includes(args.networkType) ? args.networkType : 'wifi'
+    return [{ apis: ['getNetworkType'], mode: 'success', successData: { networkType: type, errMsg: 'getNetworkType:ok' } }]
+  }
+  throw new Error('不支持的设备模拟类型: ' + kind + '（可选 battery | location | network）')
+}
+
 async function storageOp(driver, spec, opts = {}) {
   if (spec.mode === 'restore') {
-    if (!lastBackup) throw new Error('没有可用的存储备份：请先执行 {action:"storage", storageMode:"backup"}')
-    const res = await evalJSON(driver, STORAGE_EXPR({ mode: 'restore', data: lastBackup.data }))
-    return { ...res, restoredFrom: lastBackup.file, count: lastBackup.count }
+    // 优先用指定文件，其次用本次会话里的备份，最后找 traces 下最新的备份文件
+    const file = spec.file || (lastBackup && lastBackup.file) || latestBackupFile(opts.artifactsDir || '')
+    if (!file || !fs.existsSync(file)) throw new Error('没有可用的存储备份：请先执行 {action:"storage", storageMode:"backup"}')
+    const data = readBackupFile(file)
+    const res = await evalJSON(driver, STORAGE_EXPR({ mode: 'restore', data }))
+    return { ...res, restoredFrom: file, count: Object.keys(data).length }
   }
   const res = await evalJSON(driver, STORAGE_EXPR(spec))
   if (spec.mode === 'backup' && res.ok && opts.artifactsDir) {
@@ -450,6 +506,8 @@ module.exports = {
   clockStatus,
   restoreClock,
   storageOp,
+  deviceSpec,
+  latestBackupFile,
   installLeakCounters,
   readLeakCounters,
   restoreLeakCounters,

@@ -2,6 +2,8 @@
 // 用法：node e2e.js <项目目录> [label] [--coverage]   带 --coverage 时以 JS 精确覆盖率模式运行并追加覆盖率断言
 const path = require('path')
 const fs = require('fs')
+const os = require('os')
+const http = require('http')
 const { __test, TOOLS, deliver } = require('./server')
 
 const project = process.argv[2]
@@ -42,8 +44,8 @@ const stepRows = (r) => r.steps.filter((s) => s.status !== 'PASS').map(row)
 
   // 参数校验先于一切：没连接时也应先报参数错误，且不会执行任何步骤
   let threw = ''
-  try { await call('wxmp_run_steps', { title: '坏参数', steps: [{ action: 'assertText', selector: '#count' }, { action: 'tap', selector: '#inc', text: 'x' }] }) } catch (e) { threw = e.message }
-  check(/steps\[0\]: assertText 必须且只能提供/.test(threw) && /steps\[1\].text: tap 不支持该字段/.test(threw), '步骤参数错误被逐条报出')
+  try { await call('wxmp_run_steps', { title: '坏参数', steps: [{ action: 'assertText', selector: '#count' }, { action: 'tap', selector: '#inc', duration: 1 }, { action: 'network', mode: 'throttle' }] }) } catch (e) { threw = e.message }
+  check(/steps\[0\]: assertText 必须且只能提供/.test(threw) && /steps\[1\].duration: tap 不支持该字段/.test(threw) && /steps\[2\]: throttle 至少提供/.test(threw), '步骤参数错误被逐条报出')
   show('参数校验', threw)
 
   const attach = data(await call('wxmp_attach_project', covMode ? { project, coverage: true } : { project }))
@@ -193,17 +195,122 @@ const stepRows = (r) => r.steps.filter((s) => s.status !== 'PASS').map(row)
   check(uc.cancelled === true && uc.timedOut === false && uc.steps.length === 2 && uc.steps[1].status === 'ERROR' && /已中止: 用户点了停止/.test(uc.steps[1].message) && afterCount === '计数: 0', `用户取消后停止（执行了 ${uc.steps.length}/4 步，其后的 tap 没有执行）`)
   check(ucCase && ucCase.cancelled === true, '被取消的用例带 cancelled 标记')
 
+  // ---------- 手势、文本定位、组件方法 ----------
+  const isUni = attach.framework === 'uni-app'
+  const g1 = data(await call('wxmp_run_steps', { title: '手势与文本定位', steps: [
+    { action: 'navigate', method: 'reLaunch', url: '/pages/index/index' },
+    { action: 'waitFor', selector: '#lp' },
+    { action: 'longpress', selector: '#lp' },
+    { action: 'assertText', selector: '#lp', contains: '长按区: 1' },
+    { action: 'swipe', selector: '#pad', direction: 'right', distance: 90 },
+    { action: 'assertText', selector: '#pad-log', contains: 'end:' },
+    { action: 'scroll', selector: '#sv', y: 150 },
+    { action: 'wait', ms: 600 },
+    { action: 'assertText', selector: '#sv-pos', matches: '滚动位置: 150' },
+    { action: 'tap', selector: 'button', text: '翻倍' },
+    { action: 'tap', selector: '.pad', index: 1 },
+    { action: 'waitFor', selector: 'button', text: '翻倍' },
+    { action: 'scroll', y: 200 },
+    { action: 'scroll', y: 0 }
+  ] }))
+  show('run 手势与文本定位', brief(g1))
+  check(g1.ok && g1.summary.steps === 14, `手势与文本定位 ${g1.summary.passed}/${g1.summary.steps}`)
+  check(g1.steps[2].detail.includes('"via":"touch"') && g1.steps[4].detail.includes('"to":[') && g1.steps[6].detail.includes('"hit":'), '长按 / 滑动 / scroll-view 滚动都真实生效')
+  const vm = data(await call('wxmp_run_steps', { title: '组件方法 callVm', steps: [
+    { action: 'callVm', selector: '.box-host', method: 'resetTo', args: [21] },
+    { action: 'callVm', selector: '.box-host', method: 'double' }
+  ] }))
+  show('run callVm', brief(vm))
+  if (isUni) check(vm.ok && /"result":"?42"?/.test(vm.steps[1].detail), `callVm 在 uni-app 上有返回值（${vm.steps[1].detail}）`)
+  else check(vm.steps.every((s) => s.status === 'FAIL' && /Taro 不支持 callVm/.test(s.hint)), 'Taro 上 callVm 给出明确的「不支持」提示')
+
+  // ---------- 网络模拟：请求打本地 http 服务，offline / block / throttle / online 依次切换 ----------
+  const srv = http.createServer((req, res) => (req.url === '/big' ? res.end(Buffer.alloc(200 * 1024, 97)) : res.end('tiny-ok')))
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res))
+  const origin = `http://127.0.0.1:${srv.address().port}`
+  const REQ = (u) => `function () { return new Promise(function (resolve) { var t = Date.now(); wx.request({ url: ${JSON.stringify(u)}, timeout: 20000, success: function () { resolve({ ok: true, ms: Date.now() - t }) }, fail: function (e) { resolve({ ok: false, ms: Date.now() - t, err: String(e.errMsg) }) } }) }) }`
+  // 前面的用例给 request 装了 mock：先还原，请求才真正走网络
+  const net = data(await call('wxmp_run_steps', { title: '网络模拟', steps: [
+    { action: 'restore', method: 'request' },
+    { action: 'callFunction', fn: REQ(origin + '/tiny') },
+    { action: 'network', mode: 'offline' },
+    { action: 'callFunction', fn: REQ(origin + '/tiny') },
+    { action: 'network', mode: 'block', block: ['*/big'] },
+    { action: 'callFunction', fn: REQ(origin + '/big') },
+    { action: 'callFunction', fn: REQ(origin + '/tiny') },
+    { action: 'network', mode: 'throttle', downloadKbps: 60 },
+    { action: 'callFunction', fn: REQ(origin + '/big') },
+    { action: 'network', mode: 'online' },
+    { action: 'callFunction', fn: REQ(origin + '/tiny') }
+  ] }))
+  srv.close()
+  const rq = (i) => JSON.parse(JSON.parse(net.steps[i].detail).result)
+  show('run 网络模拟', { steps: stepRows(net), results: net.steps.filter((s) => s.action === 'callFunction').map((s) => JSON.parse(s.detail)) })
+  check(net.ok && rq(1).ok && !rq(3).ok && !rq(5).ok && rq(6).ok && rq(8).ms > rq(1).ms + 1000 && rq(10).ok, `网络模拟：offline 失败、block 只拦匹配的 URL、throttle 变慢（${rq(1).ms}ms -> ${rq(8).ms}ms）、online 恢复`)
+  // 列表页：接口请求在离线下失败并渲染错误提示；还原 mock 与网络后恢复
+  const lp = data(await call('wxmp_run_steps', { title: '列表页离线', steps: [
+    { action: 'network', mode: 'offline' },
+    // 请求失败在夹具里是未捕获的 Promise 拒绝：这是离线的预期表现
+    { action: 'navigate', method: 'reLaunch', url: '/pages/list/index', expectException: true },
+    { action: 'waitFor', selector: '#list-error', timeout: 8000 },
+    { action: 'assertText', selector: '#list-error', contains: '加载失败' },
+    { action: 'network', mode: 'online' },
+    { action: 'mock', method: 'request', function: MOCK_REQUEST },
+    { action: 'tap', selector: '#search-btn' },
+    { action: 'waitFor', selector: '#item-1' },
+    { action: 'assertText', selector: '#item-1', contains: 'Mock 条目 1' }
+  ] }))
+  show('run 列表页离线', brief(lp))
+  check(lp.ok && lp.summary.steps === 9, `列表页离线失败、恢复后加载 ${lp.summary.passed}/${lp.summary.steps}`)
+
+  // ---------- 重跑与 setData ----------
+  const rr = data(await call('wxmp_run_steps', { title: '重跑稳定性', rerun: 3, steps: [
+    { action: 'navigate', method: 'reLaunch', url: '/pages/index/index' },
+    { action: 'waitFor', selector: '#inc' },
+    { action: 'tap', selector: '#inc' },
+    { action: 'tap', selector: '#inc' },
+    { action: 'assertText', selector: '#count', contains: '计数: 2' }
+  ] }))
+  show('rerun', { ok: rr.ok, passRate: rr.passRate, reruns: rr.reruns, failedRuns: rr.failedRuns, runs: rr.runs, setData: rr.setData })
+  check(rr.ok && rr.passRate === 1 && rr.reruns === 3 && rr.failedRuns.length === 0 && rr.runs[1].isolation === 'default', `rerun:3 全部通过（passRate ${rr.passRate}，每次重跑前重新隔离）`)
+  check(rr.setData && rr.setData.calls > 0 && rr.setData.bytes > 0, `rerun 结果带 setData 统计（${rr.setData ? rr.setData.calls + ' 次 / ' + rr.setData.bytes + ' 字符' : '无'}）`)
+
+  // ---------- 场景：同一份文件 ----------
+  const scenarioFile = path.join(os.tmpdir(), `wxmp-scenario-${label}.json`)
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    name: '首页冒烟',
+    given: [{ action: 'navigate', method: 'reLaunch', url: '/pages/index/index' }, { action: 'waitFor', selector: '#inc' }],
+    cases: [
+      { title: '加一后计数为 1', when: [{ action: 'tap', selector: '#inc' }], then: [{ action: 'assertText', selector: '#count', contains: '计数: 1' }] },
+      { title: '长按触发 longpress', when: [{ action: 'longpress', selector: '#lp' }], then: [{ action: 'assertText', selector: '#lp', contains: '长按区: 1' }] },
+      { title: '故意失败（验证失败路径）', when: [], then: [{ action: 'assertText', selector: '#count', contains: '计数: 99' }] }
+    ]
+  }))
+  const sc = data(await call('wxmp_run_scenario', { file: scenarioFile }))
+  show('scenario', { ok: sc.ok, summary: sc.summary, cases: sc.cases.map((c) => ({ title: c.title, ok: c.ok, passed: c.passed, firstFail: c.firstFail && c.firstFail.message, setData: c.setData })) })
+  check(sc.summary.cases === 3 && sc.summary.passed === 2 && sc.summary.failed === 1 && sc.cases[2].firstFail.action === 'assertText', `场景执行 3 个用例（通过 ${sc.summary.passed}，失败 ${sc.summary.failed}，失败用例带首个失败步骤）`)
+  const scOnly = data(await call('wxmp_run_scenario', { file: scenarioFile, only: '长按', rerun: 2 }))
+  check(scOnly.summary.cases === 1 && scOnly.cases[0].reruns === 2 && scOnly.cases[0].passRate === 1, '场景 only 过滤 + rerun 覆盖')
+  threw = ''
+  try { await call('wxmp_run_scenario', { file: scenarioFile, only: '不存在的用例' }) } catch (e) { threw = e.message }
+  check(/没有匹配到用例/.test(threw), 'only 没匹配到用例时给出明确提示')
+  const badFile = path.join(os.tmpdir(), `wxmp-bad-${label}.json`)
+  fs.writeFileSync(badFile, JSON.stringify({ name: 'x', cases: [{ title: 'a', when: [{ action: 'tap' }] }] }))
+  threw = ''
+  try { await call('wxmp_run_scenario', { file: badFile }) } catch (e) { threw = e.message }
+  check(/tap 必填/.test(threw) && __test.state().cases.every((c) => c.title !== 'a'), '场景里写错的步骤整体报错、不执行')
+
   // 记录没被清：用例数应包含上面所有批次
   const casesBefore = __test.state().cases.length
   check(casesBefore >= 10, `会话记录累计 ${casesBefore} 个用例（生成报告前不清）`)
 
   const ex = data(await call('wxmp_list_exceptions', {}))
   show('exceptions (默认不含预期内)', { sessionAlive: ex.sessionAlive, unexpected: ex.unexpected, expectedHidden: ex.expectedHidden, exceptions: ex.exceptions.items.map((e) => `${e.kind} 「${e.message}」 ×${e.repeats || 1} @ ${e.source ? e.source.file + ':' + e.source.line : '未映射'}`), logs: ex.logs.items.map((l) => `${l.type} ${l.text.slice(0, 100)} ×${l.repeats || 1}`) })
-  check(ex.exceptions.items.every((e) => !e.expected) && ex.expectedHidden === 2, `默认过滤预期内异常（隐藏 ${ex.expectedHidden} 条）`)
+  check(ex.exceptions.items.every((e) => !e.expected) && ex.expectedHidden >= 2, `默认过滤预期内异常（隐藏 ${ex.expectedHidden} 条）`)
   check(ex.logs.items.every((l) => l.type === 'warn' || l.type === 'error'), `日志只含 warn/error（${ex.logs.items.map((l) => l.type).join(',') || '无'}）`)
   check(ex.logs.items.every((l) => !/^\[system\]|^\{\}$|^Error$/.test(l.text)), '日志里没有系统噪声与 "Error {}" 重复项')
   const exAll = data(await call('wxmp_list_exceptions', { includeExpected: true }))
-  check(exAll.exceptions.items.filter((e) => e.expected).length === 2, 'includeExpected 能看到预期内异常')
+  check(exAll.exceptions.items.filter((e) => e.expected).length >= 2, 'includeExpected 能看到预期内异常')
   const exPage = data(await call('wxmp_list_exceptions', { limit: 2, includeExpected: true }))
   check(exPage.exceptions.items.length === 2 && exPage.exceptions.hasMore && exPage.exceptions.nextOffset === 2, 'exceptions 分页')
   const exNext = data(await call('wxmp_list_exceptions', { limit: 2, offset: 2, includeExpected: true }))
@@ -218,6 +325,8 @@ const stepRows = (r) => r.steps.filter((s) => s.status !== 'PASS').map(row)
   check(rep1.ok === false && fs.existsSync(rep1.htmlFile) && fs.existsSync(rep1.junitFile) && rep1.recordsCleared === false, `生成报告（${path.basename(rep1.htmlFile)}，${rep1.summary.steps} 步 / 失败 ${rep1.summary.failed} / 异常 ${rep1.summary.exceptions}）`)
   check(rep2.htmlFile !== rep1.htmlFile && __test.state().cases.length === casesBefore, '报告可重复生成且不清空记录')
   check(rep1.summary.steps === __test.state().cases.filter((c) => !c.cancelled).reduce((n, c) => n + c.steps.length, 0), '被用户取消的用例不计入报告')
+  const html1 = fs.readFileSync(rep1.htmlFile, 'utf8')
+  check(html1.includes('setData 性能') && html1.includes('重跑结果') && rep1.summary.stability.rerunCases >= 1 && rep1.summary.setData.calls > 0, `报告含 setData 性能与重跑结果两节（重跑用例 ${rep1.summary.stability.rerunCases} 个，setData ${rep1.summary.setData.calls} 次）`)
   if (covMode) {
     const js = rep1.summary.jsCoverage
     const grew = ['form', 'list', 'detail'].map((p) => [p, mid.files.find((f) => f.file === `src/pages/${p}/index.vue`), js && js.files.find((f) => f.file === `src/pages/${p}/index.vue`)])

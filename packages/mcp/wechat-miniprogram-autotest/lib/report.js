@@ -49,6 +49,35 @@ function renderCoverage(cov) {
   ${cov.unselectable.length ? `<p class="muted">无 id/class、无法定位的元素（建议补 id）：${cov.unselectable.map(esc).join('、')}</p>` : ''}`
 }
 
+const fmtBytes = (n) => (n >= 1024 ? (n / 1024).toFixed(1) + 'KB' : n + 'B')
+
+// setData 性能：每个用例的调用次数与数据量（JSON.stringify 的字符数，近似值）
+function renderSetData(sd, cases) {
+  if (!sd || !sd.cases) return '<p class="muted">未统计</p>'
+  const rows = cases.filter((c) => c.setData).sort((a, b) => b.setData.bytes - a.setData.bytes).slice(0, 50).map((c) => `<tr>
+    <td>${esc(c.title)}${c.rerun ? ` <span class="badge">第 ${c.rerun.n}/${c.rerun.total} 次</span>` : ''}</td><td>${c.setData.calls}</td><td class="mono">${fmtBytes(c.setData.bytes)}</td><td class="mono">${fmtBytes(c.setData.maxBytes)}</td>
+    <td>${c.setData.partial ? '<span class="badge warn">部分</span> 用例不含 navigate，首页挂载前的调用未计入' : '完整'}</td>
+  </tr>`).join('')
+  return `<div>本次会话共 <b>${sd.cases}</b> 次用例执行，setData 调用 <b>${sd.calls}</b> 次，数据量合计 <b>${fmtBytes(sd.bytes)}</b>，单次最大载荷 <b>${fmtBytes(sd.maxBytes)}</b>。</div>
+<h3>按数据量排序（前 50）</h3>
+<table><thead><tr><th>用例</th><th>调用次数</th><th>数据量</th><th>单次最大</th><th>统计范围</th></tr></thead><tbody>${rows}</tbody></table>
+<p class="muted">口径：包装页面原型上的 setData 计数；数据量 = JSON.stringify(data) 的字符数（近似）。单次载荷过大（经验上 &gt; 100KB）或调用次数过多，是 setData 性能问题的常见来源，可用微信开发者工具的「Trace / 调试器 → Memory」进一步确认。</p>`
+}
+
+// 重跑结果：rerun &gt; 1 的用例每次通过与否
+function renderStability(st) {
+  if (!st || !st.rerunCases) return '<p class="muted">本次没有重跑的用例（wxmp_run_steps / wxmp_run_scenario 传 rerun &gt; 1 时，这里给出每个用例各次执行的结果）</p>'
+  const rows = st.cases.map((c) => `<tr>
+    <td>${esc(c.title)}</td><td>${c.reruns}</td><td>${Math.round(c.passRate * 100)}%</td>
+    <td>${c.runs.map((r) => `<span class="badge ${r.ok ? 'ok' : 'danger'}" title="${esc(r.isolation || '')}">第 ${r.run} 次 ${r.ok ? '通过' : '失败'}</span>`).join(' ')}</td>
+    <td class="mono">${c.runs.filter((r) => !r.ok).map((r) => `第 ${r.run} 次：步骤 ${r.failedSteps.join('、')}`).join('；') || '-'}</td>
+  </tr>`).join('')
+  const mark = (n, cls) => `<span class="badge ${cls}">${n} 个</span>`
+  return `<div>重跑检查 ${st.rerunCases} 个用例：${mark(st.stable, 'ok')} 每次都通过 · ${mark(st.flaky, 'warn')} 偶发失败 · ${mark(st.alwaysFailed, 'danger')} 每次都失败</div>
+<table><thead><tr><th>用例</th><th>执行次数</th><th>通过率</th><th>各次执行</th><th>失败步骤</th></tr></thead><tbody>${rows}</tbody></table>
+<p class="muted">偶发失败（通过率在 0 和 1 之间）的用例，多半依赖了未等待的异步渲染、随机数据、或上一次执行残留的状态；建议在操作后加 waitFor，并把用例依赖的 mock / storage 写进步骤开头。</p>`
+}
+
 function renderJsCoverage(js, artifactsDir) {
   if (!js) return ''
   const pct = (x) => `${x.covered}/${x.total}（${x.pct}%）`
@@ -61,12 +90,14 @@ function renderJsCoverage(js, artifactsDir) {
 
 function buildHtml(o) {
   const st = o.summary
+  const sd = st.setData || null
   const kpis = [
     { k: st.steps, v: '步骤' }, { k: st.passed, v: '通过' }, { k: st.failed, v: '失败', danger: st.failed > 0 },
     { k: st.exceptions, v: '异常', danger: st.exceptions > 0 },
     { k: st.coverage && st.coverage.pages.defined ? Math.round((st.coverage.pages.visited / st.coverage.pages.defined) * 100) + '%' : '-', v: '页面访问' },
     { k: st.coverage && st.coverage.elements.pct != null ? st.coverage.elements.pct + '%' : '-', v: '元素交互' },
-    { k: st.jsCoverage ? st.jsCoverage.totals.lines.pct + '%' : '-', v: 'JS 行覆盖' }
+    { k: st.jsCoverage ? st.jsCoverage.totals.lines.pct + '%' : '-', v: 'JS 行覆盖' },
+    { k: st.stability && st.stability.flaky ? st.stability.flaky : '-', v: '偶发失败', danger: st.stability && st.stability.flaky > 0 }
   ].map((x) => `<div class="kpi${x.danger ? ' danger' : ''}"><b>${esc(x.k)}</b><span>${esc(x.v)}</span></div>`).join('')
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -105,6 +136,8 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:28px}
 <div class="kpis">${kpis}</div>
 <section><h2>测试步骤</h2>${renderCases(o.cases, o.artifactsDir, o.embedAll)}</section>
 <section><h2>异常（${o.exceptions.length}${o.expectedExceptions ? `，其中预期内 ${o.expectedExceptions}` : ''}）</h2>${renderExceptions(o.exceptions, o)}</section>
+<section><h2>setData 性能</h2>${renderSetData(sd, o.cases)}</section>
+<section><h2>重跑结果</h2>${renderStability(st.stability)}</section>
 <section><h2>访问覆盖率</h2>${renderCoverage(st.coverage) || '<p class="muted">未统计</p>'}
 ${st.jsCoverage ? `<h3>JS 精确覆盖率（V8 Profiler，${st.jsCoverage.fromStart ? '自启动累计' : '自开启统计时起'}）</h3><div>行 ${st.jsCoverage.totals.lines.pct}%（${st.jsCoverage.totals.lines.covered}/${st.jsCoverage.totals.lines.total}） · 分支 ${st.jsCoverage.totals.branches.pct}% · 函数 ${st.jsCoverage.totals.functions.pct}%</div>${renderJsCoverage(st.jsCoverage, o.artifactsDir)}` : `<p class="muted">JS 覆盖率：${esc(st.jsCoverageError || (st.coverage ? st.coverage.note.js : '未开启'))}</p>`}
 ${st.jsCoverage ? '' : `<p class="muted">说明：这里用「访问过的页面 / 交互过的元素」替代函数级覆盖；需要行 / 分支 / 函数覆盖率时，wxmp_attach_project 传 coverage: true。</p>`}</section>

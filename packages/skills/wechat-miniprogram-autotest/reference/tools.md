@@ -8,6 +8,10 @@
 | `wxmp_attach_project` | 连接项目，启动自动化会话。每个流程的第一步 | ✎ |
 | `wxmp_inspect_page` | 列出当前页可交互元素与可用选择器，支持分页；传 `selector` 看单个元素 | ✓ |
 | `wxmp_run_steps` | 批量执行测试步骤（核心） | ✎ |
+| `wxmp_run_scenario` | 按场景文件执行用例 | ✎ |
+| `wxmp_plan_behavior` | 生成《行为测试实施方案》（扫描单元测试、逐页采集元素） | ✎ |
+| `wxmp_run_behavior` | 按审核通过的方案执行，必须 `approved: true` | ✎ |
+| `wxmp_compare_design` | 设计图还原度比对（`.pen` 图层对元素；或图片对截图） | ✓ |
 | `wxmp_smoke_pages` | 逐页冒烟巡检（含分包），统计页面访问覆盖率 | ✎ |
 | `wxmp_list_exceptions` | 本次会话的异常（带源码行）与 warn/error 日志，不清空 | ✓ |
 | `wxmp_generate_report` | 单文件 HTML + JUnit，可重复生成 | ✎ |
@@ -45,8 +49,14 @@
 | `steps` | 步骤数组，每项 `{action, ...参数}`，1 到 200 步（必填） |
 | `stopOnFail` | 失败即停止后续步骤，默认 false |
 | `timeoutMs` | 整批总超时，默认 300000，最大 1800000 |
+| `rerun` | 整批重跑次数，1 到 10，默认 1。用于发现不稳定用例 |
+| `isolation` | 重跑前的隔离，默认 true；false 关闭；也可传步骤数组，每次重跑前执行这些步骤 |
 
 通用字段：`expectException: true`（本步预期抛异常，只记录不判失败）、`screenshot: true`（通过时也截图）。
+
+带 `rerun` 时返回 `passRate`（通过率）、`failedRuns`（失败的轮次编号）、`runs`（每轮结果与隔离方式）、`setData`（`calls` 次数、`bytes` 总量、`maxBytes` 单次最大）。默认隔离会清空页面上的 mock 调用记录并回首页。
+
+`tap`、`input`、`switch`、`trigger`、`slide`、`waitFor`、`assertText` 可用 `text`（文本包含）和 `index`（从 0 起）缩小范围：`selector` 命中多个元素时先按 `text` 过滤，再取第 `index` 个。
 
 每步返回 `i / action / target / status(PASS|FAIL|ERROR) / message / hint / detail / screenshot / ms / exceptions`。
 
@@ -60,6 +70,11 @@
 - switch {selector}                    仅 switch
 - trigger {selector, type?: change, detail?}   picker / radio-group / checkbox-group 等
 - slide {selector, value}              仅 slider
+- longpress {selector, duration?: 700}  长按，触发 longpress 事件
+- swipe {selector, direction?: up|down|left|right, distance?: 80, duration?: 300}  从元素中心滑动
+- scroll {selector?, x?, y?}            不带 selector 是页面级滚动；带 selector 滚动该 scroll-view 内部（需调试端口）
+- network {mode: online|offline|throttle|block, latencyMs?, downloadKbps?, uploadKbps?, block?}  网络模拟（需调试端口）；用完切回 online
+- callVm {selector, method, args?}      调用组件实例上的方法，仅 uni-app
 - back / wait {ms≤30000}
 - waitFor {selector, timeout?: 8000, gone?: true}   接口返回后才渲染的节点必加
 - assertText {selector, contains|equals|matches|missing|notEmpty 五选一}   断言渲染文本（推荐）
@@ -111,8 +126,40 @@
 |---|---|
 | `home` | 回到首页，默认 true |
 | `clearRecords` | 同时清空用例、异常、日志与 mock 调用记录，默认 false |
+| `clearStorage` | 同时清空小程序本地缓存，默认 false |
 
-返回还原了哪些 mock。
+返回还原了哪些 mock。网络状态（`network` 步骤设置过的）也会一并还原为 online。
+
+### `wxmp_run_scenario`
+
+| 参数 | 说明 |
+|---|---|
+| `file` | 场景文件路径，JSON 格式（必填） |
+| `only` | 只执行标题包含这些关键字的用例 |
+| `rerun` | 每条用例的重跑次数，默认 1；用例里写了 `rerun` 时以用例为准 |
+| `timeoutMs` | 单条用例的总超时，默认 300000 |
+
+场景文件格式：
+
+```json
+{
+  "name": "购物流程",
+  "given": [{ "action": "navigate", "url": "/pages/cart/index" }],
+  "cases": [
+    {
+      "title": "加入购物车",
+      "given": [{ "action": "tap", "selector": "#add" }],
+      "when": [{ "action": "tap", "selector": "#checkout" }],
+      "then": [{ "action": "assertText", "selector": "#total", "equals": "99" }],
+      "rerun": 3
+    }
+  ]
+}
+```
+
+- `given`、`when`、`then` 都是 `wxmp_run_steps` 的步骤数组，按 前置 → 操作 → 断言 的顺序拼成一批执行。
+- 顶层的 `given` 会加在每条用例自己的 `given` 前面。
+- 同一份场景文件可以在 Taro、uni-app、原生小程序的夹具上通用，选择器写法一致时不需要改。
 
 ### `wxmp_capture_screenshot`
 
@@ -135,6 +182,39 @@ fullPage 注意事项：
 ### `wxmp_close_project`
 
 无参数。关闭当前项目并等端口释放。
+
+### `wxmp_plan_behavior` / `wxmp_run_behavior` 行为测试
+
+流程：生成方案 → 用户审核 → 执行。方案未经用户确认不会执行。
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `wxmp_plan_behavior` | `pages` | 只采集这些页面的元素；默认 app.json 里的全部页面（最多 30 个） |
+| | `inspectPages` | 是否逐页打开页面采集可交互元素，默认 true |
+| `wxmp_run_behavior` | `file` | 方案文档路径（`wxmp_plan_behavior` 返回的 `file`，必填） |
+| | `approved` | 用户已审核通过方案，必须为 true |
+| | `only` / `rerun` / `timeoutMs` | 与 `wxmp_run_scenario` 相同 |
+
+方案文档（Markdown）末尾有一段 ```json 代码块，结构与场景文件相同：`{name, given, cases}`。用例分两类：
+
+- **页面基线**：打开页面不报异常（`navigate` → `wait` → `assertPage`），可直接执行。
+- **单元测试转换**：由工程里的单元测试（`*.test.*`、`*.spec.*`、`__tests__/`）转换而来，只有 `given`（打开对应页面），`when` 和 `then` 待补充。没有操作也没有预期的用例执行时跳过，并在结果的 `skipped` 里列出。
+
+文档第 4 节列出各页面的可交互元素（选择器、文本），补 `when` / `then` 时从这里取选择器。
+
+### `wxmp_compare_design` 设计图还原度
+
+| 参数 | 说明 |
+|---|---|
+| `design` | 设计稿来源（必填）：`.pen` 文件绝对路径、PNG 图片路径或可直接下载的图片地址 |
+| `frame` | `.pen` 有多个画板时，作为画布的根图层 id 或名称 |
+| `page` | 设计稿对应的页面路径（如 `pages/index/index`）：传入时先打开该页面再比对；不传则比对当前页面 |
+| `offsetY` | 页面内容相对设计稿的纵向偏移，默认 `auto`（自定义导航栏为 0，否则状态栏高度 + 44） |
+| `offsetX` / `tolerance` | 横向偏移（默认 0）/ 允许的偏差像素（默认 2） |
+
+- `.pen`：图层名是 `#id` 或 `.class` 时按选择器对应到页面元素；否则按图层文本对应到页面上文本相同的元素。逐层比对位置、尺寸、文本、字体颜色与字号。返回 `score`（0–100：位置尺寸 60% + 文本 25% + 字体样式 15%）、逐层结果 `rows` 和未对应的图层 `unmatched`。
+- 图片：把设计图缩放到截图宽度后做像素差异，返回 `diffRatio`、差异区域和差异图路径。状态栏、导航栏和字体渲染与设计稿不同，结果只作参考。
+- 元素位置通过开发者工具远程调试端口量取，需要以 `--remote-debugging-port=9222` 启动开发者工具。先让小程序停在设计稿对应的页面。
 
 ## 环境变量
 

@@ -176,6 +176,8 @@ function renderCoverage(coverage) {
         <td>${f.functionPct}%</td>
         <td>${f.coveredLines}/${f.executableLines}</td>
         <td><span class="bar"><i style="width:${Math.min(100, f.linePct)}%"></i></span>${f.linePct}%</td>
+        <td>${f.coveredBranches}/${f.totalBranches}</td>
+        <td><span class="bar"><i style="width:${Math.min(100, f.branchPct)}%"></i></span>${f.branchPct}%</td>
       </tr>`
     )
     .join('')
@@ -189,15 +191,29 @@ function renderCoverage(coverage) {
       </tr>`
     )
     .join('')
+  const branches = (coverage.partialBranches || [])
+    .slice(0, 15)
+    .map(
+      (b) => `<tr>
+        <td class="mono">${esc(b.file)}</td>
+        <td class="mono">${b.line}:${b.column}</td>
+        <td>${b.status === 'untaken' ? '未走过' : '部分走过'}</td>
+        <td class="mono">${b.count}/${b.parentCount == null ? '-' : b.parentCount}</td>
+        <td>${esc(b.fn)}</td>
+      </tr>`
+    )
+    .join('')
   return `
     <div class="kpis small">
       <div class="kpi"><b>${t.functionPct}%</b><span>函数覆盖</span></div>
       <div class="kpi"><b>${t.coveredFunctions}/${t.totalFunctions}</b><span>已覆盖函数</span></div>
       <div class="kpi"><b>${t.linePct}%</b><span>行覆盖</span></div>
+      <div class="kpi"><b>${t.branchPct}%</b><span>分支覆盖</span></div>
       <div class="kpi"><b>${coverage.scripts}</b><span>脚本数</span></div>
     </div>
     <h3>按文件</h3>
-    <table><thead><tr><th>文件</th><th>函数</th><th>函数覆盖</th><th>行</th><th>行覆盖</th></tr></thead><tbody>${rows}</tbody></table>
+    <table><thead><tr><th>文件</th><th>函数</th><th>函数覆盖</th><th>行</th><th>行覆盖</th><th>分支</th><th>分支覆盖</th></tr></thead><tbody>${rows}</tbody></table>
+    ${branches ? `<h3>未完整走过的分支</h3><table><thead><tr><th>文件</th><th>行列</th><th>状态</th><th>次数/父区间</th><th>所在函数</th></tr></thead><tbody>${branches}</tbody></table>` : ''}
     ${gaps ? `<h3>未覆盖函数（建议补测）</h3><table><thead><tr><th>文件</th><th>行</th><th>函数</th></tr></thead><tbody>${gaps}</tbody></table>` : ''}
   `
 }

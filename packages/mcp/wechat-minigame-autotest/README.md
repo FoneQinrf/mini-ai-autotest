@@ -9,9 +9,12 @@
 
 - 截图、找图（像素级匹配）、点击、长按、拖拽、等待、断言，以及一次下发多步的 `wxgame_run`。
 - **引擎节点树**（对齐官方 MiniGameTest 接入规范）：自带 engineTest 直接读；Cocos/Laya/Egret 未适配时运行时注入适配器，语义节点选择、点击命中预判（浮层遮挡判定）。
-- 自动游玩、探索式测试、回放、**本地录制**（人工玩一遍，AI 回放断言）、视觉判定、模糊测试。
-- 异常追踪与源码行定位、覆盖率、性能基线 / 帧稳定性 / **CPU Profile**（top 函数 + 源码行，.cpuprofile 可进 Chrome DevTools）、网络监测 / 弱网 / 录制回放。
-- wx API 故障注入、支付广告沙箱、泄漏监控、长稳、生命周期、上线前自检。
+- 自动游玩、探索式测试（`seed` 可复现、`resume` 续跑）、回放、**本地录制**（人工玩一遍，AI 回放断言）、视觉判定、模糊测试。
+- **探索状态图**：`wxgame_state_graph` 把「状态 → 动作 → 新状态」落盘，找出死状态、少走的状态、环，并生成到达少见状态的可回放用例。
+- 异常追踪与源码行定位、覆盖率（行 / 函数 / **分支**，列出只走了部分分支结果的位置）、性能基线 / 帧稳定性 / **CPU Profile**（top 函数 + 源码行，.cpuprofile 可进 Chrome DevTools）、网络监测 / 弱网 / 录制回放。
+- wx API 故障注入、支付广告沙箱、**存档矩阵**（逐份存档启动验证，结束后还原）、泄漏监控、长稳、生命周期、上线前自检。
+- 多分辨率模拟时 `wx.getSystemInfoSync` 等 API 同步返回模拟后的尺寸；可模拟电量、定位、网络类型。
+- 节点树支持 Cocos / Laya / Egret / Pixi。
 - HTML + JUnit 报告（含微信云测大盘口径达标判定），`wxgame_ci` 一条命令跑完。
 - **云测桥接**：`wxgame_export_minigametest` 把本地跑通的步骤生成官方 MiniGameTest test.js，提交云测真机执行。
 
@@ -95,14 +98,14 @@ node server.js
 
 注册后重启客户端会话。
 
-## 工具（40 个）
+## 工具（41 个）
 
 | 类别 | 工具 |
 |---|---|
 | 连接 | `wxgame_attach` `wxgame_layout` `wxgame_calibrate` |
 | 节点树 | `wxgame_node_tree` `wxgame_node_find` `wxgame_node_tap` `wxgame_node_hittest` |
 | 基础动作 | `wxgame_screenshot` `wxgame_stitch` `wxgame_find_image` `wxgame_tap` `wxgame_drag` `wxgame_state` `wxgame_eval` `wxgame_wait_for` `wxgame_assert` `wxgame_run` |
-| 自动化 | `wxgame_autoplay` `wxgame_explore` `wxgame_replay` `wxgame_record` `wxgame_trace` `wxgame_coverage` `wxgame_visual_check` `wxgame_visual_ai` `wxgame_invariants` `wxgame_checkpoint` |
+| 自动化 | `wxgame_autoplay` `wxgame_explore` `wxgame_state_graph` `wxgame_replay` `wxgame_record` `wxgame_trace` `wxgame_coverage` `wxgame_visual_check` `wxgame_visual_ai` `wxgame_invariants` `wxgame_checkpoint` `wxgame_plan_behavior` `wxgame_run_behavior` `wxgame_compare_design` |
 | 性能与网络 | `wxgame_perf`（含 CPU Profile）`wxgame_network` `wxgame_emulate` |
 | 高可用 | `wxgame_fuzz` `wxgame_soak` `wxgame_lifecycle` `wxgame_inject` |
 | 一条命令 | `wxgame_ci` `wxgame_preflight` |
@@ -136,6 +139,7 @@ wxgame_ci {seconds:30, title:"每日回归"}
 - `reports/report-<时间>.html` / `.xml`：HTML 报告与 JUnit
 - `traces/autoplay-<时间>.jsonl`、`traces/explore-<时间>.json`：事件流与动作序列（可 `wxgame_replay`）
 - `coverage/coverage-<时间>.json`、`baselines/perf-baseline.json`、`shots/`、`diffs/` 等
+- `traces/state-graph.json`：探索状态图（节点、转移、历次运行的 seed）
 
 ## 环境变量
 
@@ -163,7 +167,7 @@ npm install
 npm run build                  # 产出 dist/server.js（见「安装与注册」方式 1）
 npm start                      # 启动服务（stdio）
 npm run smoke                  # 冒烟自测（需要开发者工具在运行并打开工程）
-npm run smoke2                 # 新版能力冒烟，32 项（含节点树 / CPU Profile / 录制 / 云测导出）
+npm run smoke2                 # 新版能力冒烟，32 项；其中 2 项受「已知限制」里覆盖率与 CPU Profile 的影响
 npm pack                       # 打包
 ```
 

@@ -249,13 +249,80 @@ class Automator {
     return { pageId: p.pageId, path: norm(p.path), ...el }
   }
 
-  async textOf(selector) {
-    const el = await this.element(selector)
+  async textOf(selector, opts) {
+    const el = await this.locate(selector, opts)
     const r = await this.send('Element.getDOMProperties', { pageId: el.pageId, elementId: el.elementId, names: ['innerText'] })
     return r.properties[0] === undefined || r.properties[0] === null ? '' : String(r.properties[0])
   }
 
-  async exists(selector) { try { await this.textOf(selector); return true } catch (e) { if (isFatal(e)) throw e; return false } }
+  async exists(selector, opts) { try { await this.locate(selector, opts); return true } catch (e) { if (isFatal(e)) throw e; return false } }
+
+  // 带文本 / 序号的定位结果描述（target 字段用）
+  locateLabel(selector, { text, index } = {}) { return selector + (text !== undefined ? `[text~="${text}"]` : '') + (index !== undefined ? `[${index}]` : '') }
+
+  // 按 selector 取元素；selector 命中多个时用 text（文本包含）过滤，再用 index（从 0 起）取第 N 个
+  async locate(selector, { text, index } = {}) {
+    const p = await this.top()
+    if (text === undefined && index === undefined) return { pageId: p.pageId, path: norm(p.path), ...(await this.send('Page.getElement', { pageId: p.pageId, selector })) }
+    let list = (await this.send('Page.getElements', { pageId: p.pageId, selector })).elements || []
+    if (text !== undefined) {
+      const hits = []
+      for (const e of list) {
+        const t = await this.send('Element.getDOMProperties', { pageId: p.pageId, elementId: e.elementId, names: ['innerText'] }).catch(() => ({ properties: [] }))
+        if (String(t.properties[0] === undefined || t.properties[0] === null ? '' : t.properties[0]).includes(String(text))) hits.push(e)
+      }
+      list = hits
+    }
+    const pick = index === undefined ? list[0] : list[index]
+    if (!pick) throw new Error(`no such element: ${this.locateLabel(selector, { text, index })}（匹配到 ${list.length} 个）`)
+    return { pageId: p.pageId, path: norm(p.path), ...pick }
+  }
+
+  // 触点：pageX/pageY/clientX/clientY 全带上，兼容两种取值口径
+  static point(x, y) { return { identifier: 0, pageX: x, pageY: y, clientX: x, clientY: y } }
+
+  // 派发一次触摸事件；touchend 时 touches 为空，坐标只在 changedTouches 里（与真实事件一致）
+  touch(el, type, points) {
+    const touches = type === 'touchend' ? [] : points
+    return this.send('Element.' + type, { pageId: el.pageId, elementId: el.elementId, touches, changedTouches: points })
+  }
+
+  async offsetOf(el) {
+    const o = await this.send('Element.getOffset', { pageId: el.pageId, elementId: el.elementId })
+    const left = o.left == null ? (o.x || 0) : o.left
+    const top = o.top == null ? (o.y || 0) : o.top
+    return { left, top, width: o.width != null ? o.width : o.right != null ? o.right - left : null, height: o.height != null ? o.height : o.bottom != null ? o.bottom - top : null }
+  }
+
+  // 长按：优先用协议的 Element.longpress，未实现时退化为 touchstart → 等待 → touchend（实测开发者工具 2.02 未实现）
+  async longpress(el, duration = 700) {
+    const q = { pageId: el.pageId, elementId: el.elementId }
+    const native = await this.send('Element.longpress', q, 3000).then(() => true, () => false)
+    if (native) return { via: 'longpress', duration }
+    const off = await this.offsetOf(el)
+    const pt = Automator.point(off.left + 10, off.top + 10)
+    await this.touch(el, 'touchstart', [pt])
+    await this.pause(duration)
+    await this.touch(el, 'touchend', [pt])
+    return { via: 'touch', duration }
+  }
+
+  // 滑动：从元素中心出发，按方向移动 distance（CSS px），touchmove 分多次派发
+  async swipe(el, { direction = 'up', distance = 80, duration = 300 } = {}) {
+    const off = await this.offsetOf(el)
+    const x0 = off.left + (off.width ? off.width / 2 : 10)
+    const y0 = off.top + (off.height ? off.height / 2 : 10)
+    const d = { up: [0, -distance], down: [0, distance], left: [-distance, 0], right: [distance, 0] }[direction]
+    if (!d) throw new StepFail(`direction 只能是 up / down / left / right，实际 "${direction}"`)
+    const steps = Math.max(2, Math.min(12, Math.round(duration / 30)))
+    await this.touch(el, 'touchstart', [Automator.point(x0, y0)])
+    for (let i = 1; i <= steps; i++) {
+      await this.touch(el, 'touchmove', [Automator.point(x0 + (d[0] * i) / steps, y0 + (d[1] * i) / steps)])
+      await this.pause(duration / steps)
+    }
+    await this.touch(el, 'touchend', [Automator.point(x0 + d[0], y0 + d[1])])
+    return { direction, distance, duration, from: [Math.round(x0), Math.round(y0)], to: [Math.round(x0 + d[0]), Math.round(y0 + d[1])] }
+  }
 
   async read(selector) {
     const el = await this.element(selector)
@@ -266,9 +333,10 @@ class Automator {
   }
 
   // 点击；若触发了跳转，自动等新页面就绪
-  async tap(selector, settleMs = 400) {
+  async tap(selector, settleMs = 400) { return this.tapElement(await this.element(selector), settleMs) }
+
+  async tapElement(el, settleMs = 400) {
     const before = await this.top()
-    const el = await this.element(selector)
     await this.send('Element.tap', { pageId: el.pageId, elementId: el.elementId })
     const t0 = Date.now()
     let moved = false
@@ -314,6 +382,45 @@ class Automator {
   async callFunction(fn, args) {
     const r = await this.send('App.callFunction', { functionDeclaration: fn, args: args || [] })
     return r.result
+  }
+
+  // ---------- setData 统计 ----------
+  // 基础库把 setData 定义成页面原型上的不可配置访问器（不能直接替换），框架的调用走 this.setData 的属性查找。
+  // 做法：在「拥有 setData 的那层原型」和它的子原型之间插入一层，放一个同名包装函数——
+  // 当前页面和之后新建的同类型页面都会被统计到（含页面挂载时的首次渲染）。两个框架一致。
+  // 状态存 getApp().__wxmpSetData：drainHooks() 会整体替换 app.__wxmp，不能放那里。
+  // 幂等：已处理过的子原型带标记；页面类型（构造函数）新出现时再调一次才会补上
+  async installSetDataHook() {
+    return this.callFunction(`function () {
+      var app = getApp()
+      if (!app.__wxmpSetData) app.__wxmpSetData = { n: 0, bytes: 0, max: 0, maxSeq: 0, pages: {}, installed: Date.now() }
+      var pages = getCurrentPages(), done = 0
+      for (var i = 0; i < pages.length; i++) {
+        var p = pages[i], owner = p, child = p
+        while (owner && !Object.prototype.hasOwnProperty.call(owner, 'setData')) owner = Object.getPrototypeOf(owner)
+        while (child && Object.getPrototypeOf(child) !== owner) child = Object.getPrototypeOf(child)
+        if (!owner || !child || child.__wxmpBelow) continue
+        var orig = owner.setData
+        var middle = Object.create(owner, { setData: { value: function (d, cb) {
+          var st = getApp().__wxmpSetData
+          st.n++
+          try { var len = JSON.stringify(d).length; st.bytes += len; if (len > st.max) { st.max = len; st.maxSeq = st.n } } catch (e) {}
+          var r = this && this.route
+          if (r) st.pages[r] = (st.pages[r] || 0) + 1
+          return orig.call(this, d, cb)
+        }, writable: true, configurable: true } })
+        Object.setPrototypeOf(child, middle)
+        child.__wxmpBelow = true
+        done++
+      }
+      return done
+    }`)
+  }
+
+  // 累计计数快照；钩子没装上时返回 null。reset：清零「单次最大载荷」，之后读到的就是这一段内的最大值
+  async setDataStat(reset) {
+    const s = await this.callFunction('function (reset) { var a = getApp(); var s = a && a.__wxmpSetData; if (s && reset) { s.max = 0; s.maxSeq = s.n } return s ? { n: s.n, bytes: s.bytes, max: s.max, maxSeq: s.maxSeq, pages: s.pages } : null }', [!!reset]).catch(() => null)
+    return s && typeof s.n === 'number' ? s : null
   }
 
   // ---------- wx API mock ----------

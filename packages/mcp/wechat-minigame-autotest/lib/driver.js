@@ -199,6 +199,7 @@ class GameDriver {
     this._layout = null
     this._offset = null
     this._transform = null // {mx,my,tx,ty}: page = m·game + t（仿射映射，校准时测得）
+    this.pendingReloadAt = null // 最近一次往被测工程里写产物的时间；settle() 据此等待页面重载
   }
 
   // 游戏坐标 → 页面坐标（仿射）。校准完成前等同恒等映射
@@ -248,7 +249,8 @@ class GameDriver {
     projectRoot = null
   } = {}) {
     await this.close()
-    this.client = await CdpClient.attach({ port: this.port, contextExpr })
+    // 已识别过被测工程后，重新附着只认该工程的渲染页，避免工程重启期间附着到别的游戏窗口
+    this.client = await CdpClient.attach({ port: this.port, contextExpr, projectRoot: this.projectRoot || projectRoot || null })
     await this.client.init({ contextExpr })
     this.applyArtifactsPolicy(projectRoot)
     if (installProbe) await this.installProbe().catch(() => null)
@@ -626,7 +628,9 @@ class GameDriver {
   }
 
   // 轮询等待表达式返回 true，超时抛错
-  async waitForExpr(expr, { timeout = 5000, interval = 100 } = {}) {
+  // reprobe：游戏刚重启时执行上下文会重建，附着那一刻选中的可能还是适配层上下文；
+  // 每次轮询重新挑选游戏上下文，避免一直在旧上下文里等不到游戏状态
+  async waitForExpr(expr, { timeout = 5000, interval = 100, reprobe = false } = {}) {
     const deadline = Date.now() + timeout
     let lastError = null
     for (;;) {
@@ -636,6 +640,7 @@ class GameDriver {
       } catch (e) {
         lastError = e // 状态读取失败（如正在重启）时继续轮询
       }
+      if (reprobe) await this.cdp._probeGameContext().catch(() => null)
       if (Date.now() >= deadline) {
         throw new Error('等待超时: ' + expr + (lastError ? '（' + lastError.message + '）' : ''))
       }
@@ -653,7 +658,38 @@ class GameDriver {
     const file = this.artifactPath(name)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, buf)
+    this.noteProjectWrite(file)
     return file
+  }
+
+  // 记录「刚往被测工程目录里写了文件」。开发者工具监听工程目录，任何写入都会触发重新编译，
+  // 页面约 1.5 秒后重载：之后必须先 settle() 等页面回来
+  noteProjectWrite(file) {
+    const root = this.projectRoot
+    if (root && file && path.resolve(file).startsWith(path.resolve(root) + path.sep)) this.pendingReloadAt = Date.now()
+    return this
+  }
+
+  // 等待写入引发的重新编译结束：页面存活后重新挑选游戏上下文并重装探针（重载后执行上下文是全新的）。
+  // 返回 true 表示确实等待过一次重载
+  async settle() {
+    if (!this.pendingReloadAt) return false
+    const wait = 2600 - (Date.now() - this.pendingReloadAt)
+    if (wait > 0) await sleep(wait)
+    this.pendingReloadAt = null
+    if (!this.connected) return true // 连接已断：交给调用方重新 attach
+    this._layout = null
+    let alive = false
+    for (let i = 0; i < 24 && !alive; i++) {
+      await this.cdp._probeGameContext().catch(() => null)
+      alive = await this.eval('1').then((v) => v === 1, () => false)
+      if (!alive) await sleep(500)
+    }
+    if (alive) {
+      await this.installProbe().catch(() => null)
+      await this.installRender().catch(() => null)
+    }
+    return true
   }
 
   screenHash(pngBuf) {

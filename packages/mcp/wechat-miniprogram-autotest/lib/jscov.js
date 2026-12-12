@@ -2,10 +2,8 @@
 // 再经脚本内联的 sourcemap（uni-app 还要再经构建 .map）回到源码，输出 istanbul（JSON / lcov / HTML）与逐文件汇总。
 // 前置：开发者工具以 --remote-debugging-port=<port> 启动；automator 通道本身没有 Profiler 域。
 const fs = require('fs')
-const http = require('http')
 const path = require('path')
 const { createHash } = require('crypto')
-const WebSocket = require('ws')
 const { parse } = require('@babel/parser')
 const { SourceMapConsumer } = require('source-map')
 const V8ToIstanbul = require('v8-to-istanbul')
@@ -33,17 +31,7 @@ const inlineMap = (url) => {
   if (!m) return null
   try { return JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')) } catch (e) { return null }
 }
-const getJson = (url) => new Promise((res, rej) => {
-  const req = http.get(url, (r) => {
-    let s = ''
-    r.setEncoding('utf8')
-    r.on('data', (d) => { s += d })
-    r.on('end', () => { try { res(JSON.parse(s)) } catch (e) { rej(e) } })
-  })
-  req.on('error', rej)
-  req.setTimeout(3000, () => req.destroy(new Error('timeout')))
-})
-const debugVersion = async (port) => { try { return await getJson(`http://127.0.0.1:${port}/json/version`) } catch (e) { return null } }
+const { Cdp, debugVersion } = require('./cdp')
 
 function hashIndex(dir, out = new Map()) {
   let names = []
@@ -487,17 +475,9 @@ class JsCoverage {
   async connect() {
     const v = await debugVersion(this.port)
     if (!v) throw new Error(NO_DEBUG_PORT(this.port))
-    const ws = new WebSocket(v.webSocketDebuggerUrl)
-    await new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new Error('连接调试端口超时')), 10000)
-      ws.once('open', () => { clearTimeout(timer); res() })
-      ws.once('error', (e) => { clearTimeout(timer); rej(new Error('连接调试端口失败: ' + e.message)) })
-    })
-    this.ws = ws
-    this.pending = new Map()
-    this.seq = 0
-    ws.on('message', (d) => this._on(d))
-    ws.on('close', () => { this.closed = true; for (const p of this.pending.values()) { clearTimeout(p.timer); p.rej(new Error('调试连接已断开')) } this.pending.clear() })
+    this.cdp = new Cdp()
+    await this.cdp.connect({ url: v.webSocketDebuggerUrl })
+    this.cdp.on((method, params, sessionId) => this._on({ method, params, sessionId }))
     // 连接时已经开着的目标（别的项目窗口、本项目旧窗口的 webview）记下来：它们会不带父会话地被挂上来，分不清归属，不收
     const { targetInfos } = await this.send('Target.getTargets')
     this.existing = new Set(targetInfos.map((t) => t.targetId))
@@ -505,13 +485,7 @@ class JsCoverage {
   }
 
   send(method, params = {}, sessionId) {
-    if (this.closed) return Promise.reject(new Error('调试连接已断开'))
-    const id = ++this.seq
-    return new Promise((res, rej) => {
-      const timer = setTimeout(() => { this.pending.delete(id); rej(new Error(`${method} 超时`)) }, 30000)
-      this.pending.set(id, { res, rej, timer })
-      this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }), (e) => { if (e) { clearTimeout(timer); this.pending.delete(id); rej(e) } })
-    })
+    return this.cdp.send(method, params, sessionId)
   }
 
   isProjectPage(t) { return t.type === 'page' && /electron-project\.html/.test(t.url) && safeDecode(t.url).includes(this.ideProject) }
@@ -691,7 +665,7 @@ class JsCoverage {
 
   close() {
     this.closed = true
-    try { this.ws.close() } catch (e) { /* 忽略 */ }
+    if (this.cdp) this.cdp.close()
   }
 }
 

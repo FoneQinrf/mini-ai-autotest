@@ -4,21 +4,22 @@
 const fs = require('fs')
 const path = require('path')
 const readline = require('readline')
-const { GameDriver, safeWritePath, fitAffine } = require('./lib/driver')
+const { GameDriver, sleep, safeWritePath, fitAffine } = require('./lib/driver')
 const { waitForTarget } = require('./lib/cdp')
 const { decode, stitchPngs } = require('./lib/matcher')
 const { runAutoplay } = require('./lib/autoplay')
 const { Tracer } = require('./lib/tracer')
 const { SourceResolver } = require('./lib/sourcemap')
 const { CoverageCollector } = require('./lib/coverage')
-const { runExplore, replayActions } = require('./lib/explore')
+const { runExplore, replayActions, getLastGraph } = require('./lib/explore')
 const { writeReport, analyzeRun } = require('./lib/report')
 const { PerfSampler, baselinePath, loadBaseline, saveBaseline, comparePerf, setCpuThrottle, getCpuThrottle, profileCpu } = require('./lib/perf')
 const { analyzeImage } = require('./lib/vision')
 const { runSession } = require('./lib/pipeline')
 const { diffPng } = require('./lib/diff')
 const { NetworkMonitor } = require('./lib/network')
-const { InvariantEngine } = require('./lib/invariants')
+const { InvariantEngine, BUILTIN } = require('./lib/invariants')
+const stategraph = require('./lib/stategraph')
 const { runFuzz } = require('./lib/fuzz')
 const { runSoak } = require('./lib/soak')
 const lifecycle = require('./lib/lifecycle')
@@ -27,7 +28,10 @@ const checkpoint = require('./lib/checkpoint')
 const emulate = require('./lib/emulate')
 const screencast = require('./lib/screencast')
 const inject = require('./lib/inject')
+const archive = require('./lib/archive')
 const { runSteps } = require('./lib/run')
+const behavior = require('./lib/behavior')
+const design = require('./lib/design')
 const { measureFrames } = require('./lib/frame-stats')
 const nodes = require('./lib/nodes')
 const record = require('./lib/record')
@@ -35,7 +39,7 @@ const { exportMinigametest, saveExport } = require('./lib/export-test')
 const PROMPTS = require('./lib/prompts')
 
 const SERVER_NAME = 'wechat-minigame-autotest'
-const SERVER_VERSION = '2.2.3'
+const SERVER_VERSION = '2.4.0'
 // 被安装进 node_modules（npx / npm i）时包目录不可靠，产物改写到当前工作目录
 const TOOL_DIR = /[\\/]node_modules[\\/]/.test(__dirname) ? process.cwd() : __dirname
 
@@ -190,12 +194,15 @@ function recordVisual(list) {
 
 async function ensureDriver(args = {}) {
   if (!driver) driver = new GameDriver({})
+  // 上一次往被测工程里写产物会触发开发者工具重新编译：等页面重载完成再继续，否则后续操作落在空白页上
+  await driver.settle()
   if (!driver.connected) {
     // 隐式附着不校准、不产生任何触摸：避免只读工具首次调用时误点开始/广告/购买
     await driver.attach({
       calibrate: args.calibrate === true,
       contextExpr: args.contextExpr,
-      installRender: true
+      installRender: true,
+      projectRoot: args.projectRoot || null
     })
   }
   return driver
@@ -473,12 +480,13 @@ const TOOLS = [
   {
     name: 'wxgame_node_tree',
     description:
-      '读取引擎节点树（对齐官方 MiniGameTest 的 engineTest 接入规范）。游戏自带 engineTest 直接读；Cocos/Laya/Egret 未适配时自动注入运行时适配器（不改源码）。语义节点比截图找图更稳，responsible 字段可预判点击是否生效。',
+      '读取引擎节点树（对齐官方 MiniGameTest 的 engineTest 接入规范）。游戏自带 engineTest 直接读；Cocos/Laya/Egret/Pixi 未适配时自动注入运行时适配器（不改源码）。语义节点比截图找图更稳，responsible 字段可预判点击是否生效。',
     inputSchema: {
       type: 'object',
       properties: {
         depth: { type: 'number', description: '内联回传的树深度，默认 3（完整树始终落盘）' },
         includeInvisible: { type: 'boolean', description: '统计是否包含不可见节点，默认 true' },
+        pixiExpr: { type: 'string', description: 'Pixi 游戏的应用实例或舞台表达式，如 "GameGlobal.app"；应用实例挂在全局时可不传' },
         save: { type: 'string', description: '落盘文件名（相对 artifacts 目录 nodes/，不能含 ..）' }
       }
     },
@@ -496,9 +504,11 @@ const TOOLS = [
     },
     handler: async (args) => {
       const d = await ensureDriver()
+      // Pixi 应用实例不挂在全局时，由调用方用表达式指定，记在驱动上供后续节点查找/点击共用
+      if (args.pixiExpr) d.pixiExpr = String(args.pixiExpr)
       const meta = await nodes.fetchTree(d)
       if (!meta.available) {
-        const out = { available: false, reason: meta.reason, hint: '自研/旧引擎无 engineTest 时回退图像/状态通道（find_image / state）' }
+        const out = { available: false, reason: meta.reason, hint: '自研/旧引擎无 engineTest 时回退图像/状态通道（find_image / state）；Pixi 游戏可传 pixiExpr 指定应用实例（如 "GameGlobal.app"）' }
         return { content: [jsonText(out)], structuredContent: out }
       }
       const flat = nodes.flatten(meta.tree, { includeInvisible: args.includeInvisible !== false })
@@ -1297,7 +1307,7 @@ const TOOLS = [
   {
     name: 'wxgame_explore',
     description:
-      '探索式自动测试：状态新颖度 + 覆盖率增益驱动，未探索区域优先，动作序列可回放。传 goal 可做目标导向探索（沿已知状态图回到访问最少的状态再随机探索，直到 goal.expr 为 true）。',
+      '探索式自动测试：状态新颖度 + 覆盖率增益驱动，未探索区域优先，动作序列可回放。传 goal 可做目标导向探索（沿已知状态图回到访问最少的状态再随机探索，直到 goal.expr 为 true）。传 seed 可复现动作序列；传 resume 续跑已落盘的状态图。每次运行都会把状态图写到 traces/state-graph.json。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1305,6 +1315,8 @@ const TOOLS = [
         seconds: { type: 'number', description: '探索时长（秒），默认 20' },
         maxActions: { type: 'number', description: '最多动作数，0 表示只按时长，默认 0' },
         intervalMs: { type: 'number', description: '动作间隔毫秒，默认 220' },
+        seed: { type: 'number', description: '随机种子。相同 seed、相同 maxActions 下动作序列可复现；不传则按当前时间生成，结果里返回 seed' },
+        resume: { type: 'boolean', description: '续跑：加载 traces/state-graph.json 里已累积的状态图继续探索（结束时合并写回）。分辨率与上次不一致时放弃续跑并返回 graph_layout_mismatch，默认 false' },
         coverageGuided: { type: 'boolean', description: '是否用覆盖率增益与网格扫描驱动探索，默认 true' },
         goal: {
           type: 'object',
@@ -1341,6 +1353,8 @@ const TOOLS = [
             maxActions: args.maxActions,
             intervalMs: args.intervalMs,
             coverageGuided: args.coverageGuided,
+            seed: args.seed,
+            resume: args.resume === true,
             ...pickGameplay(args),
             goal: args.goal,
             tracer,
@@ -1374,6 +1388,40 @@ const TOOLS = [
       }
       const out = await trimRun(args, summary, 'explore', { screencast: summary.screencast })
       return { content: [jsonText(out), ...screencastImages(summary, inlineKeyframeCount(args, summary))], structuredContent: out }
+    }
+  },
+  {
+    name: 'wxgame_state_graph',
+    description:
+      '探索状态图：wxgame_explore 每次运行都会把状态转移图累积到 traces/state-graph.json。save 保存（可先用 run 指定的秒数跑一轮探索），analyze 找出死状态、少走的状态、环和高频转移，cases 从图里生成到达少见状态的可回放用例（actions 可交给 wxgame_replay）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['save', 'analyze', 'cases'], description: 'save | analyze | cases，默认 analyze' },
+        file: { type: 'string', description: '状态图文件（相对 artifacts 或绝对路径），默认 traces/state-graph.json' },
+        run: { type: 'number', description: 'save 时可先跑一轮探索再保存，值为探索秒数（大于 0 生效）' },
+        maxCases: { type: 'number', description: 'cases 时最多生成的用例数，默认 10' },
+        maxSteps: { type: 'number', description: 'cases 时单条用例的最大动作数，默认 12' }
+      }
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const action = args.action || 'analyze'
+      const file = stategraph.graphPath(d.artifactsDir, args.file)
+      if (action === 'save') {
+        if (args.run > 0) await TOOL_MAP.get('wxgame_explore').handler({ ...lastGameplay, seconds: args.run })
+        const last = getLastGraph()
+        if (!last) throw new Error('还没有可保存的状态图，请先执行 wxgame_explore')
+        // 换了保存位置时不覆盖那里已有的图：布局一致就合并
+        const existing = last.file !== file && fs.existsSync(file) ? stategraph.load(file) : null
+        const graph = existing && stategraph.sameLayout(existing.layout, last.graph.layout) ? stategraph.merge(existing, last.graph) : last.graph
+        stategraph.save(file, graph)
+        return { content: [jsonText({ action, file, nodeCount: graph.nodes.length, edgeCount: graph.edges.length, runs: (graph.runs || []).length })] }
+      }
+      const graph = stategraph.load(file)
+      if (!graph) throw new Error('还没有状态图，请先执行 wxgame_explore')
+      if (action === 'cases') return { content: [jsonText({ action, file, ...stategraph.generateCases(graph, { maxCases: args.maxCases, maxSteps: args.maxSteps }) })] }
+      return { content: [jsonText({ action, file, ...stategraph.analyze(graph) })] }
     }
   },
   {
@@ -2198,20 +2246,43 @@ const TOOLS = [
   {
     name: 'wxgame_invariants',
     description:
-      '业务不变量：action=set 设置「每步都必须成立」的断言表达式（返回真值即通过），clear 清除，check 立即校验，get 列出。设置后 autoplay/explore/ci 每轮自动检查，违反记录 invariant_violation。',
+      '业务不变量：action=set 设置「每步都必须成立」的断言表达式（返回真值即通过），clear 清除，check 立即校验，get 列出。builtin 列出内置模板（数值有限、非负、区间、数组长度上限），带 name + expr 时按模板登记；mine 在正常运行中采样数值路径并生成区间候选；load 批量登记。设置后 autoplay/explore/ci 每轮自动检查，违反记录 invariant_violation。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['set', 'clear', 'check', 'get'], description: 'set | clear | check | get，默认 get' },
+        action: { type: 'string', enum: ['set', 'clear', 'check', 'get', 'mine', 'load', 'builtin'], description: 'set | clear | check | get | mine | load | builtin，默认 get' },
         name: { type: 'string', description: '不变量名称' },
         expr: { type: 'string', description: '在游戏上下文求值的表达式，真值表示成立' },
         message: { type: 'string', description: '失败时的说明' },
-        severity: { type: 'string', enum: ['high', 'medium', 'low'], description: 'high | medium | low，默认 high' }
+        severity: { type: 'string', enum: ['high', 'medium', 'low'], description: 'high | medium | low，默认 high' },
+        exprs: { type: 'array', items: { type: 'string' }, description: 'mine 时采样的根表达式（返回对象或数组），默认取最近一次探索的状态表达式或 GameGlobal.databus' },
+        samples: { type: 'number', description: 'mine 时的采样次数，默认 20' },
+        intervalMs: { type: 'number', description: 'mine 时的采样间隔毫秒，默认 200' },
+        depth: { type: 'number', description: 'mine 时对象展开层数，默认 3' },
+        register: { type: 'boolean', description: 'mine 时是否直接把生成的区间登记为不变量，默认 false（只返回候选）' },
+        min: { type: 'number', description: 'builtin=range 的下界' },
+        max: { type: 'number', description: 'builtin=range 的上界 / builtin=arrayMax 的长度上限' },
+        items: { type: 'array', items: { type: 'object' }, description: 'load 时批量登记的不变量 [{name, expr, severity}]' }
       }
     },
     handler: async (args) => {
       const d = await ensureDriver()
       const engine = getInvariants()
+      if (args.action === 'builtin') {
+        if (!args.name) return { content: [jsonText({ templates: Object.entries(BUILTIN).map(([name, t]) => ({ name, desc: t.desc })) })] }
+        const item = engine.builtin(args.name, { expr: args.expr, message: args.message, severity: args.severity, min: args.min, max: args.max })
+        return { content: [jsonText({ set: item, total: engine.list().length })] }
+      }
+      if (args.action === 'mine') {
+        const roots = Array.isArray(args.exprs) && args.exprs.length ? args.exprs.map(String) : [lastGameplay.stateExpr || 'GameGlobal.databus']
+        const r = await engine.mineRanges(d, { exprs: roots, samples: args.samples, intervalMs: args.intervalMs, depth: args.depth })
+        if (args.register === true) r.loaded = engine.load(r.items)
+        return { content: [jsonText(r)] }
+      }
+      if (args.action === 'load') {
+        if (!Array.isArray(args.items)) throw new Error('load 需要 items（[{name, expr, severity}]）')
+        return { content: [jsonText(engine.load(args.items))] }
+      }
       const action = args.action || 'get'
       if (action === 'set') {
         if (!args.name) throw new Error('set 需要 name')
@@ -2309,11 +2380,19 @@ const TOOLS = [
   {
     name: 'wxgame_emulate',
     description:
-      '设备与环境模拟：action=apply 切换视口与 DPR 并重新校准触控 | info 列出预设 | restore 恢复 | safeArea 读取胶囊按钮/安全区并检查元素是否被遮挡 | rotate 运行中横竖屏互换并触发 wx.onWindowResize。',
+      '设备与环境模拟：action=apply 切换视口与 DPR 并重新校准触控（尺寸同步到 wx.getSystemInfoSync / getWindowInfo / getSystemInfo）| device 模拟电量/定位/网络类型 | info 列出预设 | restore 恢复 | safeArea 读取胶囊按钮/安全区并检查元素是否被遮挡 | rotate 运行中横竖屏互换并触发 wx.onWindowResize。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['apply', 'restore', 'info', 'safeArea', 'rotate'], description: 'apply | restore | info | safeArea | rotate，默认 info' },
+        action: { type: 'string', enum: ['apply', 'restore', 'info', 'safeArea', 'rotate', 'device'], description: 'apply | restore | info | safeArea | rotate | device，默认 info' },
+        deviceKind: { type: 'string', enum: ['battery', 'location', 'network'], description: 'device：模拟类型，必填' },
+        level: { type: 'number', description: 'device=battery：电量 0-100，默认 20' },
+        charging: { type: 'boolean', description: 'device=battery：是否充电中，默认 false' },
+        latitude: { type: 'number', description: 'device=location：纬度，默认 31.2304' },
+        longitude: { type: 'number', description: 'device=location：经度，默认 121.4737' },
+        accuracy: { type: 'number', description: 'device=location：精度（米），默认 30' },
+        speed: { type: 'number', description: 'device=location：速度，默认 0' },
+        networkType: { type: 'string', enum: ['wifi', '2g', '3g', '4g', '5g', 'none', 'unknown'], description: 'device=network：网络类型，默认 wifi' },
         preset: {
           type: 'string',
           enum: [
@@ -2351,6 +2430,31 @@ const TOOLS = [
     handler: async (args) => {
       const d = await ensureDriver()
       const action = args.action || 'info'
+      if (action === 'device') {
+        if (!args.deviceKind) throw new Error('device 需要 deviceKind（battery | location | network）')
+        const specs = inject.deviceSpec(args.deviceKind, args)
+        const wanted = new Set(specs.reduce((all, s) => all.concat(s.apis), []))
+        // 返回本次涉及的 API 里已生效的（注入状态里的 patched 是累计列表）
+        const patched = []
+        const missing = []
+        for (const spec of specs) {
+          const r = await inject.patchWxApis(d, spec)
+          for (const name of r.patched || []) if (wanted.has(name) && !patched.includes(name)) patched.push(name)
+          if (r.missing && r.missing.length) missing.push(...r.missing)
+        }
+        attachSection('inject', { device: { kind: args.deviceKind, patched } })
+        return {
+          content: [
+            jsonText({
+              emulated: true,
+              kind: args.deviceKind,
+              patched,
+              missing,
+              hint: (missing.length ? 'missing 表示当前基础库没有这些 API；' : '') + '游戏重新读取对应接口时生效（已缓存的旧值不会变）；用 wxgame_inject {action:"restore", scope:"wxApi"} 还原'
+            })
+          ]
+        }
+      }
       if (action === 'safeArea') {
         const r = await emulate.safeArea(d, { elements: args.elements })
         attachSection('safeArea', { ...r, anomalies: undefined }, r.anomalies)
@@ -2377,6 +2481,138 @@ const TOOLS = [
         return { content: [jsonText(r)] }
       }
       return { content: [jsonText(emulate.info(d))] }
+    }
+  },
+  {
+    name: 'wxgame_plan_behavior',
+    description:
+      '生成《行为测试实施方案》：扫描被测工程里的单元测试，结合当前运行状态，产出一份含可执行用例 JSON 的 Markdown 文档。文档需要用户审核后才能执行（见 wxgame_run_behavior）。先 attach 并进入要测的页面再调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectRoot: { type: 'string', description: '被测工程根目录（与 wxgame_attach 的 projectRoot 一致）；未传时沿用 attach 时传入的值' }
+      }
+    },
+    handler: async (args) => {
+      const d = await ensureDriver()
+      const project = args.projectRoot || d.projectRoot
+      if (!project) throw new Error('缺少工程目录：请先以 projectRoot 参数 wxgame_attach，或在本调用里传入 projectRoot')
+      const tests = behavior.scanUnitTests(project)
+      const L = await d.layout()
+      const runtime = { gameW: L.gameW, gameH: L.gameH }
+      const globals = await d.eval('JSON.stringify(Object.keys(GameGlobal).filter(function (k) { return !/^__/.test(k) }))').catch(() => '[]')
+      let keys = []
+      try { keys = JSON.parse(globals) } catch (e) { /* 取不到全局变量时按没有状态对象处理 */ }
+      const STATE_KEYS = ['databus', 'store', 'state', 'app', 'gameState']
+      const key = STATE_KEYS.find((k) => keys.includes(k))
+      Object.assign(runtime, { stateExpr: key ? `JSON.stringify(GameGlobal.${key})` : null, hasDatabus: key === 'databus' })
+      const planName = 'plans/behavior-plan-' + stamp() + '.md'
+      const { md, cases } = behavior.buildPlanMd({ project, tests, runtime, planFile: d.artifactPath(planName) })
+      const planFile = d.saveArtifact(planName, Buffer.from(md, 'utf8'))
+      const ready = cases.filter((c) => !behavior.isDraft(c)).length
+      const out = {
+        ok: true,
+        file: planFile,
+        projectRoot: project,
+        unitTests: { files: tests.files.length, cases: tests.cases.length, active: tests.cases.filter((c) => !c.skipped).length },
+        cases: { total: cases.length, ready, draft: cases.length - ready },
+        runtime,
+        note: '方案已生成，需要用户审核。把方案内容（用例清单和待补充项）展示给用户；用户确认或补充后调用 wxgame_run_behavior {file, approved: true} 执行。未获确认不要执行。'
+      }
+      return { content: [jsonText(out)], isError: false }
+    }
+  },
+  {
+    name: 'wxgame_run_behavior',
+    description:
+      '按审核通过的《行为测试实施方案》执行行为测试。必须先由用户审核方案，再带 approved: true 调用；用例的 steps 写法与 wxgame_run 相同。逐条执行用例，每条用例失败即停止该条并继续下一条，返回每条用例的步骤结果。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '方案文档路径（wxgame_plan_behavior 返回的 file）' },
+        approved: { type: 'boolean', description: '用户已审核通过方案。必须为 true 才会执行' },
+        only: { type: 'array', items: { type: 'string' }, description: '只执行标题在此列表中的用例（可选）' }
+      },
+      required: ['file', 'approved']
+    },
+    handler: async (args) => {
+      if (args.approved !== true) throw new Error('未获确认：行为测试方案需要用户审核通过后才能执行。请把方案内容给用户确认，确认后带 approved: true 重新调用')
+      const d = await ensureDriver()
+      const file = resolvePath(args.file)
+      const plan = behavior.parsePlan(file)
+      const only = Array.isArray(args.only) && args.only.length ? new Set(args.only.map(String)) : null
+      const cases = plan.cases.map((c, i) => ({ ...c, n: i + 1 })).filter((c) => !only || only.has(c.title) || only.has(String(c.n)))
+      if (!cases.length) throw new Error('方案里没有符合条件的用例（only 没有匹配到任何用例标题）')
+      const results = []
+      const t0 = Date.now()
+      for (const c of cases) {
+        if (behavior.isDraft(c)) { results.push({ n: c.n, title: c.title, status: 'draft', reason: '步骤为空，待补充' }); continue }
+        process.stderr.write(`[behavior] #${c.n} ${c.title}\n`)
+        const res = await runSteps(d, c.steps, { captureOnFail: false, resolve: resolvePath, onLog: (line) => process.stderr.write(line + '\n') })
+        results.push({ n: c.n, title: c.title, status: res.ok ? 'passed' : 'failed', steps: res.steps, executed: res.executed, failed: res.failed || null, results: res.results })
+      }
+      const passed = results.filter((r) => r.status === 'passed').length
+      const failed = results.filter((r) => r.status === 'failed').length
+      // 与 wxgame_run 相同的运行记录结构：跑完可以直接 wxgame_report / wxgame_analyze
+      lastRun = {
+        run: { at: new Date().toISOString(), mode: 'behavior', title: plan.name || null, durationMs: Date.now() - t0, steps: results.reduce((s, r) => s + (r.steps || 0), 0), executed: results.length, ok: failed === 0, failed: failed ? `${failed} 条用例失败` : null, failShot: null, anomalyCount: 0, anomalyKinds: [] },
+        anomalies: [],
+        trace: [],
+        coverage: null,
+        perf: lastPerf,
+        runResults: results.flatMap((r) => (r.results || []).map((s) => ({ ...s, case: r.title })))
+      }
+      const out = {
+        ok: failed === 0,
+        plan: file,
+        cases: { total: results.length, passed, failed, draft: results.filter((r) => r.status === 'draft').length },
+        results,
+        note: results.some((r) => r.status === 'draft') ? '状态为 draft 的用例步骤为空，执行时已跳过；需要补齐步骤后重新执行。' : undefined
+      }
+      return { content: [jsonText(out)], isError: failed > 0 }
+    }
+  },
+  {
+    name: 'wxgame_compare_design',
+    description:
+      '设计图还原度测试：把设计稿与运行中的游戏画面比对。design 传 Pencil 设计稿（.pen）时，按名字把设计图层对应到运行中的节点，逐层比对位置与尺寸；design 传图片（PNG 路径或 URL）时，与当前截图做像素差异（仅供参考）。先用 wxgame_node_tree 确认节点名与设计图层名一致。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        design: { type: 'string', description: '设计稿来源：.pen 文件绝对路径、PNG 图片路径或可直接下载的图片地址。来源由用户提供' },
+        frame: { type: 'string', description: '设计稿里作为画布的根图层 id 或名称（.pen 有多个画板时使用）；默认取第一个带尺寸的图层' },
+        tolerance: { type: 'number', description: '位置与尺寸允许的偏差（像素，默认 2）' }
+      },
+      required: ['design']
+    },
+    handler: async (args) => {
+      if (!args.design) throw new Error(design.NO_DESIGN)
+      const d = await ensureDriver()
+      const des = await design.loadDesign(args.design)
+      if (des.kind === 'image') {
+        const shot = await d.screenshot()
+        const diff = design.imageDiff(des.image, shot)
+        const out = { ok: !diff.error, design: { source: des.source, kind: 'image' }, image: { diffRatio: diff.diffRatio, changedPixels: diff.changedPixels, compared: diff.compared, boundingBox: diff.boundingBox, error: diff.error, referenceOnly: true }, note: '图片比对只作参考：像素差异受字体渲染、模拟器缩放和动态内容影响，不能作为还原度的结论。' }
+        return { content: [jsonText(out)], isError: false }
+      }
+      const L = await d.layout()
+      const tree = await nodes.fetchTree(d, { inject: true })
+      const flat = nodes.flatten(tree.tree || tree, { includeInvisible: false })
+      const scale = design.scaleOf(des.frame, L.gameW)
+      const layers = design.comparable(des.layers)
+      const { rows, unmatched, globalOffset } = design.compareGeometry(layers, design.matcher(flat), { scale, tolerance: args.tolerance })
+      const passed = rows.filter((r) => r.ok).length
+      const out = {
+        ok: rows.length > 0 && passed === rows.length,
+        design: { source: des.source, kind: 'pen', frame: des.frame },
+        scale,
+        rows,
+        summary: { compared: rows.length, passed, failed: rows.length - passed, unmatchedLayers: unmatched },
+        globalOffset,
+        note: rows.length ? undefined : '设计图层没有对应到任何运行中的节点：请确认游戏停在设计稿对应的画面，并且节点名与设计图层名一致（用 wxgame_node_tree 查看）。'
+      }
+      // 比对结果本身是正常返回：有差异体现在 ok:false 里，不按工具错误处理
+      return { content: [jsonText(out)], isError: false }
     }
   },
   {
@@ -2503,7 +2739,11 @@ const TOOLS = [
         api: { type: 'string', description: 'calls：只看某个 API 的调用' },
         clear: { type: 'boolean', description: 'calls：查看后是否清空已记录的调用' },
         rate: { type: 'number', description: 'clock：时间倍率（60 表示 1 秒模拟 1 分钟），1 还原' },
-        storageMode: { type: 'string', enum: ['backup', 'set', 'corrupt', 'restore', 'get', 'clear'], description: 'storage：backup 备份 | set 写入 | corrupt 损坏 | restore 还原备份 | get 读取 | clear 清空' },
+        storageMode: { type: 'string', enum: ['backup', 'set', 'corrupt', 'restore', 'get', 'clear', 'matrix'], description: 'storage：backup 备份 | set 写入 | corrupt 损坏 | restore 还原备份（file 指定备份文件，不传取最新备份）| get 读取 | clear 清空 | matrix 存档矩阵' },
+        file: { type: 'string', description: 'storage restore：备份文件路径，不传则用最近一次备份' },
+        saves: { type: 'array', items: { type: 'object' }, description: 'storage matrix：要逐个验证的存档 [{name, data}]，或 {name, clear:true} 空存档、{name, corrupt:true} 损坏的存档；不传默认验证空存档与损坏的存档' },
+        each: { type: 'array', items: { type: 'object' }, description: 'storage matrix：每份存档启动后执行的 wxgame_run 步骤（如 eval + assert），不传则只检查能否正常启动' },
+        reload: { type: 'boolean', description: 'storage matrix：写入存档后是否重启游戏（通过开发者工具关闭并重新打开工程，约 45 秒一份）。false 则只写入不重启，默认 true' },
         data: { type: 'object', additionalProperties: true, description: 'storage set：要写入的键值（如旧版本存档结构）' },
         key: { type: 'string', description: 'storage corrupt：要损坏的键，不传则处理全部键' },
         value: { description: 'storage corrupt：指定的损坏值；不传则按原值做截断/类型错乱' },
@@ -2564,7 +2804,55 @@ const TOOLS = [
       }
       if (action === 'storage') {
         const mode = args.storageMode || 'get'
-        const r = await inject.storageOp(d, { mode, data: args.data, key: args.key, value: args.value }, { artifactsDir: d.artifactsDir })
+        if (mode === 'matrix') {
+          const r = await archive.storageMatrix(
+            {
+              backup: () => inject.storageOp(d, { mode: 'backup' }, { artifactsDir: d.artifactsDir }),
+              reset: () => inject.storageOp(d, { mode: 'restore' }, { artifactsDir: d.artifactsDir }),
+              apply: (save) => inject.storageOp(d, { mode: save.clear ? 'clear' : save.corrupt ? 'corrupt' : 'set', data: save.data, key: save.key, value: save.value }),
+              // 重启 = 让开发者工具重新打开工程（约 10-20 秒），再等游戏代码启动完成。
+              // 重新打开后本工程的渲染页要过一会儿才出现；附着只认本工程的渲染页，出现之前重试
+              restart: async () => {
+                await archive.devtoolsRestart(d.projectRoot, d.port)
+                let lastError = null
+                for (let waited = 0; waited < 60000; waited += 2000) {
+                  await sleep(2000)
+                  try {
+                    await d.attach({ calibrate: false, projectRoot: d.projectRoot })
+                    lastError = null
+                    break
+                  } catch (e) {
+                    lastError = e
+                  }
+                }
+                if (lastError) throw lastError
+                await d.waitForExpr('typeof GameGlobal !== "undefined" && !!(GameGlobal.canvas || (typeof canvas !== "undefined" && canvas))', { timeout: 60000, reprobe: true })
+                await sleep(1500)
+              },
+              anomalies: async (fn) => {
+                const t = new Tracer(d, { captureCdp: true })
+                await t.start().catch(() => null)
+                try {
+                  await fn()
+                } finally {
+                  await t.stop().catch(() => null)
+                }
+                // 开发者工具自己请求内部接口失败（如 apihelper）与游戏无关，不计入
+                return t.all().filter((a) => !/\/apihelper\//.test((a.raw && a.raw.url) || a.url || ''))
+              },
+              run: (steps) => runSteps(d, steps, { captureOnFail: true, resolve: resolvePath }),
+              shot: async (name, index) => {
+                const file = `shots/storage-matrix-${stamp()}-${index}.png`
+                await d.screenshot({ file })
+                return path.join(d.artifactsDir, file)
+              }
+            },
+            { saves: args.saves, each: args.each, reload: args.reload }
+          )
+          attachSection('storageMatrix', { ...r, saves: r.saves.map((s) => ({ ...s, anomalies: undefined })) }, r.saves.flatMap((s) => s.anomalies || []))
+          return { content: [jsonText({ ...r, hint: '每份存档启动后都检查了运行时异常与检查步骤；结束时已还原到运行前的存档' })] }
+        }
+        const r = await inject.storageOp(d, { mode, data: args.data, key: args.key, value: args.value, file: args.file }, { artifactsDir: d.artifactsDir })
         if (!r.ok) throw new Error('存储操作失败: ' + (r.error || r.reason || '未知原因'))
         return {
           content: [
@@ -2640,6 +2928,7 @@ const ANNOTATIONS = {
   wxgame_soak: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   wxgame_lifecycle: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   wxgame_invariants: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  wxgame_state_graph: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   wxgame_checkpoint: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   wxgame_emulate: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   wxgame_run: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
@@ -2706,6 +2995,8 @@ function hintForError(message) {
   if (/检查点不存在/.test(msg)) return '先用 wxgame_checkpoint {action:"save", name:"..."} 创建基线。'
   if (/尚未启动覆盖率/.test(msg)) return '先调用 wxgame_coverage {action:"start"}。'
   if (/还没有运行记录|还没有性能数据/.test(msg)) return '先执行 wxgame_run / wxgame_autoplay / wxgame_explore / wxgame_ci。'
+  if (/还没有(可保存的)?状态图/.test(msg)) return '先执行 wxgame_explore（可传 seed 复现、resume 续跑）累积状态图，再调用 wxgame_state_graph。'
+  if (/未识别到 .*Pixi 引擎/.test(msg)) return 'Pixi 游戏需能找到带 stage 的应用实例：把应用实例挂到全局后重新 wxgame_attach，或调用 wxgame_node_tree 时传 pixiExpr（如 "GameGlobal.app"）。'
   if (/超时/.test(msg)) return '可适当增大超时参数，或确认游戏已进入可交互状态。'
   return null
 }
@@ -2767,7 +3058,7 @@ async function handle(msg) {
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         instructions:
-          '微信小游戏自动化测试工具。先 wxgame_attach；多步操作优先用 wxgame_run 批量执行（一次调用完成截图→找图→点击→等待→断言）；单个动作用 layout/screenshot/find_image/tap/drag/state/wait_for/assert；回归用 wxgame_autoplay，覆盖率增益探索用 wxgame_explore（可传 goal 做目标导向探索）；运行时异常用 wxgame_trace（默认分页），覆盖率用 wxgame_coverage；视觉判定用 wxgame_visual_ai / wxgame_visual_check，性能与帧稳定性用 wxgame_perf（frames / throttle）；故障注入、沙箱、时钟快进、存档损坏用 wxgame_inject；网络失败注入与录制回放用 wxgame_network；输入鲁棒性用 wxgame_fuzz；长稳与泄漏用 wxgame_soak；生命周期用 wxgame_lifecycle；业务约束用 wxgame_invariants；分辨率与安全区用 wxgame_emulate；上线前用 wxgame_preflight；wxgame_ci 一条命令跑完整流水线并返回 passed/exitCode（玩法参数继承最近的 autoplay/explore 配置）；wxgame_analyze 输出异常归因，wxgame_report 生成 HTML + JUnit 报告。标准流程可从 prompts/list 获取（smoke / regression / preflight / deep），报告与最近运行结果可从 resources/list 读取。仅支持微信开发者工具模拟器。'
+          '微信小游戏自动化测试工具。先 wxgame_attach；多步操作优先用 wxgame_run 批量执行（一次调用完成截图→找图→点击→等待→断言）；单个动作用 layout/screenshot/find_image/tap/drag/state/wait_for/assert；回归用 wxgame_autoplay，覆盖率增益探索用 wxgame_explore（可传 goal 做目标导向探索）；运行时异常用 wxgame_trace（默认分页），覆盖率用 wxgame_coverage；视觉判定用 wxgame_visual_ai / wxgame_visual_check，性能与帧稳定性用 wxgame_perf（frames / throttle）；故障注入、沙箱、时钟快进、存档损坏与存档矩阵用 wxgame_inject；探索状态图用 wxgame_state_graph（analyze / cases）；分支级覆盖看 wxgame_coverage stop 返回的 branchPct 与 partialBranches；网络失败注入与录制回放用 wxgame_network；输入鲁棒性用 wxgame_fuzz；长稳与泄漏用 wxgame_soak；生命周期用 wxgame_lifecycle；业务约束用 wxgame_invariants；分辨率与安全区用 wxgame_emulate；上线前用 wxgame_preflight；wxgame_ci 一条命令跑完整流水线并返回 passed/exitCode（玩法参数继承最近的 autoplay/explore 配置）；wxgame_analyze 输出异常归因，wxgame_report 生成 HTML + JUnit 报告。标准流程可从 prompts/list 获取（smoke / regression / preflight / deep），报告与最近运行结果可从 resources/list 读取。仅支持微信开发者工具模拟器。'
       })
       return
     case 'notifications/initialized':

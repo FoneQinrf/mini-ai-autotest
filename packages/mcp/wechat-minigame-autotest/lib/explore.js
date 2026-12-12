@@ -6,12 +6,28 @@
 const fs = require('fs')
 const path = require('path')
 const { sleep } = require('./driver')
+const sg = require('./stategraph')
+
+// 最近一次 explore 之后内存里的完整状态图（已与落盘的图合并），供 wxgame_state_graph 保存
+let lastGraph = null
+
+// 与 fuzz 相同的可复现伪随机数
+function mulberry32(seed) {
+  let a = seed >>> 0
+  return function () {
+    a = (a + 0x6d2b79f5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
 
 const ANOMALY_COOLDOWN_MS = 3000
 const WARN_KINDS = new Set(['consoleWarn'])
 
-function rand(min, max) {
-  return Math.round(min + Math.random() * (max - min))
+// 随机源可注入：默认不固定，explore 传入按 seed 生成的序列，保证同一 seed 的动作可复现
+function rand(min, max, rng = Math.random) {
+  return Math.round(min + rng() * (max - min))
 }
 
 function stamp(d = new Date()) {
@@ -84,6 +100,9 @@ async function runExplore(driver, opts = {}) {
   const readState = () => (stateExpr ? driver.state(stateExpr) : driver.state())
   const log = opts.onLog || (() => {})
   const artifactsDir = driver.artifactsDir
+  const seed = opts.seed == null ? Date.now() >>> 0 : Number(opts.seed) >>> 0
+  const rng = mulberry32(seed)
+  const graphFile = sg.graphPath(artifactsDir, opts.graphFile)
   const base = `traces/explore-${stamp()}`
   const actionsFile = path.join(artifactsDir, base + '.json')
   fs.mkdirSync(path.dirname(actionsFile), { recursive: true })
@@ -97,6 +116,13 @@ async function runExplore(driver, opts = {}) {
   const seenHashes = new Set()
   // 状态转移图：from → to 的边及触发动作，用于发现死状态与不可达路径
   const transitions = new Map()
+  // 续跑相关：落盘的图、续跑前的访问次数（用于算本次运行自己的增量）、落盘图里已有的状态签名
+  let savedGraph = null
+  let layout = { gameW: 0, gameH: 0 }
+  let graphResume = 'none'
+  let graphResumeError = null
+  const priorVisits = new Map()
+  const savedSigs = new Set()
   // 目标导向探索用：节点访问次数 + 可重放的出边（带动作参数），用于 BFS 规划到「少见状态」的最短动作序列
   const visits = new Map()
   const graph = new Map()
@@ -206,6 +232,25 @@ async function runExplore(driver, opts = {}) {
 
   try {
     const L = await driver.layout()
+    layout = { gameW: L.gameW, gameH: L.gameH }
+    // 续跑：把上次落盘的状态图灌入访问次数与边表。布局（分辨率）不一致时状态签名全部失配，放弃续跑
+    if (opts.resume === true) {
+      // 落盘的图读不出来时不中断探索，只是不续跑
+      const saved = (() => { try { return sg.load(graphFile) } catch (e) { graphResumeError = e.message; return null } })()
+      if (graphResumeError) graphResume = 'graph_invalid'
+      else if (!saved) graphResume = 'no_saved_graph'
+      else if (!sg.sameLayout(saved.layout, layout)) graphResume = 'graph_layout_mismatch'
+      else {
+        savedGraph = saved
+        const t = sg.toTables(saved)
+        for (const [k, v] of t.visits) { visits.set(k, v); priorVisits.set(k, v) }
+        for (const n of saved.nodes) savedSigs.add(n.sig)
+        for (const e of t.graph) graph.set(e[0], e[1])
+        for (const e of t.transitions) transitions.set(e[0], e[1])
+        graphResume = 'resumed'
+        log(`[explore] 续跑已加载状态图 ${saved.nodes.length} 个节点 / ${saved.edges.length} 条边`)
+      }
+    }
     const start = await readState().catch(() => null)
     log(`[explore] 开始 target=${driver.cdp.target.url} canvas=${L.gameW}x${L.gameH} profile=${profileName}`)
 
@@ -244,12 +289,12 @@ async function runExplore(driver, opts = {}) {
 
     const pickCell = () => {
       if (!cells.length) return null
-      if (sweepMode || Math.random() >= 0.2) {
+      if (sweepMode || rng() >= 0.2) {
         // 未扫描的格子优先；都扫过则选增益最高且尝试最少的
         const sorted = cells.slice().sort((a, b) => a.attempts - b.attempts || b.gain - a.gain)
         return sorted[0]
       }
-      return cells[Math.floor(Math.random() * cells.length)]
+      return cells[Math.floor(rng() * cells.length)]
     }
 
     const deadline = Date.now() + seconds * 1000
@@ -489,8 +534,8 @@ async function runExplore(driver, opts = {}) {
         const jitterY = Math.round(cellH * 0.25)
         const clampX = (v) => Math.max(play.x0, Math.min(play.x1, v))
         const clampY = (v) => Math.max(play.y0, Math.min(play.y1, v))
-        const targetX = cell ? clampX(Math.round(cell.cx + rand(-jitterX, jitterX))) : rand(play.x0, play.x1)
-        const targetY = cell ? clampY(Math.round(cell.cy + rand(-jitterY, jitterY))) : rand(play.y0, play.y1)
+        const targetX = cell ? clampX(Math.round(cell.cx + rand(-jitterX, jitterX, rng))) : rand(play.x0, play.x1, rng)
+        const targetY = cell ? clampY(Math.round(cell.cy + rand(-jitterY, jitterY, rng))) : rand(play.y0, play.y1, rng)
         if (cell) cell.attempts += 1
 
         // 玩家位置：通用状态优先，其次自定义 playerExpr
@@ -509,9 +554,9 @@ async function runExplore(driver, opts = {}) {
           ? { x: player.x + (player.w || 0) / 2, y: player.y + (player.h || 0) / 2 }
           : null
 
-        const roll = Math.random()
+        const roll = rng()
         if (roll < lpChance) {
-          const holdMs = 600 + rand(0, 400)
+          const holdMs = 600 + rand(0, 400, rng)
           action = { type: 'longPress', x: targetX, y: targetY, holdMs, cell: cell ? cell.id : null }
           await driver.longPressGame(targetX, targetY, { holdMs })
           taps += 1
@@ -535,16 +580,16 @@ async function runExplore(driver, opts = {}) {
           } else if (profileName === 'match3' || dragFrom === 'cell') {
             from = { x: targetX, y: targetY }
           } else {
-            from = { x: rand(play.x0, play.x1), y: rand(play.y0, play.y1) }
+            from = { x: rand(play.x0, play.x1, rng), y: rand(play.y0, play.y1, rng) }
           }
           let to = { x: targetX, y: targetY }
           if (dragFrom !== 'player' && (profileName === 'match3' || dragFrom === 'cell')) {
-            to = { x: clampX(targetX + (Math.random() < 0.5 ? cellW : -cellW)), y: targetY }
+            to = { x: clampX(targetX + (rng() < 0.5 ? cellW : -cellW)), y: targetY }
           } else if (dragFrom !== 'player' && profileName === 'runner') {
-            to = { x: targetX, y: play.y0 + rand(0, Math.round(cellH)) }
+            to = { x: targetX, y: play.y0 + rand(0, Math.round(cellH), rng) }
           }
           if (Math.abs(to.x - from.x) < 2 && Math.abs(to.y - from.y) < 2) {
-            to = { x: clampX(from.x + rand(-80, 80)), y: clampY(from.y + rand(-80, 80)) }
+            to = { x: clampX(from.x + rand(-80, 80, rng)), y: clampY(from.y + rand(-80, 80, rng)) }
           }
           action = { type: 'drag', fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, cell: cell ? cell.id : null }
           await driver.dragGame(from, to, { steps: 3, stepMs: 12 })
@@ -669,7 +714,15 @@ async function runExplore(driver, opts = {}) {
           }
         : { enabled: false },
       goal: goal ? { ...goalStat } : undefined,
-      actionsFile
+      seed,
+      actionsFile,
+      stateGraph: {
+        ...stateGraph,
+        resume: graphResume,
+        resumeError: graphResumeError || undefined,
+        // 本次运行的签名里不在落盘图中的个数；续跑成功时它衡量的是「这次新走了多少状态」
+        newNodes: Array.from(seenSignatures).filter((x) => !savedSigs.has(x)).length
+      }
     }
 
     let enriched = anomalies
@@ -682,6 +735,23 @@ async function runExplore(driver, opts = {}) {
     }
     summary.anomalies = enriched
     if (tracer) summary.trace = tracer.all()
+    summary.stateGraph.graphFile = graphFile
+
+    // 落盘状态图：本次运行自己的节点与边，与续跑时加载的图合并后写回
+    try {
+      const own = new Map()
+      for (const x of seenSignatures) {
+        const n = (visits.get(x) || 0) - (priorVisits.get(x) || 0)
+        if (n > 0) own.set(x, n)
+      }
+      const runGraph = sg.fromRun(own, graph, { entry: driver.cdp.target.url, layout, run: { at: summary.at, seed, actions: actions.length, resume: graphResume } })
+      const full = savedGraph ? sg.merge(savedGraph, runGraph) : runGraph
+      sg.save(graphFile, full)
+      lastGraph = { graph: full, file: graphFile }
+      summary.stateGraph.saved = { nodes: full.nodes.length, edges: full.edges.length, runs: full.runs.length }
+    } catch (e) {
+      summary.stateGraph.saveError = e.message
+    }
 
     try {
       fs.writeFileSync(
@@ -691,7 +761,7 @@ async function runExplore(driver, opts = {}) {
             version: 1,
             createdAt: summary.at,
             target: driver.cdp.target.url,
-            layout: { gameW: 0, gameH: 0 },
+            layout,
             options: {
               seconds,
               maxActions,
@@ -768,4 +838,4 @@ async function replayActions(driver, file, opts = {}) {
   }
 }
 
-module.exports = { runExplore, replayActions, stateSignature }
+module.exports = { runExplore, replayActions, stateSignature, getLastGraph: () => lastGraph }

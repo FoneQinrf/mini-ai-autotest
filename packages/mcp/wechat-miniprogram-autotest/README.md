@@ -8,6 +8,11 @@
 ## 能做什么
 
 - 导航、点击、输入、switch、trigger、slider 等元素交互，文本 / 元素 / 页面 / storage / mock 断言。
+- 手势：长按、滑动、滚动（页面级与 scroll-view）；按文本和序号定位元素。
+- 网络模拟：离线、限速、按 URL 拦截，真实作用于 `wx.request` 等请求。
+- 场景文件（`wxmp_run_scenario`）：按 given / when / then 组织多条用例；步骤可重跑并隔离，统计通过率与 `setData` 次数、数据量。
+- 行为测试（`wxmp_plan_behavior` → 审核 → `wxmp_run_behavior`）：扫描工程里的单元测试并转换成页面上的行为用例，生成实施方案，用户审核后再执行。
+- 设计图还原度（`wxmp_compare_design`）：把 Pencil 设计稿的图层与页面元素逐个比对位置、尺寸、文本和字体，给出评分。
 - `wx.request` 等 `wx` API 的接口 mock。
 - 逐页冒烟巡检（含分包），统计页面 / 元素访问覆盖率。
 - 异常回源码行（产物带 sourcemap 时）。
@@ -100,7 +105,11 @@ node server.js
 |---|---|
 | `wxmp_attach_project` | 连接项目，启动自动化会话。每个流程的第一步 |
 | `wxmp_inspect_page` | 列出当前页可交互元素与可用选择器 |
-| `wxmp_run_steps` | 批量执行测试步骤（核心） |
+| `wxmp_run_steps` | 批量执行测试步骤（核心），支持 `rerun` 重跑与 `isolation` 隔离 |
+| `wxmp_run_scenario` | 按场景文件批量执行用例 |
+| `wxmp_plan_behavior` | 生成《行为测试实施方案》：扫描单元测试、逐页采集元素，产出含可执行用例的文档（需用户审核） |
+| `wxmp_run_behavior` | 按审核通过的方案执行，必须带 `approved: true` |
+| `wxmp_compare_design` | 设计图还原度比对：`.pen` 图层对元素的位置 / 尺寸 / 文本 / 字体比对；或设计图对截图的像素差异（参考） |
 | `wxmp_smoke_pages` | 逐页冒烟巡检，统计页面访问覆盖率 |
 | `wxmp_list_exceptions` | 本次会话的异常（带源码行）与 warn / error 日志 |
 | `wxmp_generate_report` | 单文件 HTML + JUnit |
@@ -149,6 +158,11 @@ wxmp_close_project
 - 断言只看渲染文本，读不到页面实例上的业务状态字段（uni-app 可用 `callFunction` 经 `$vm` 直调）。
 - JS 覆盖率：Taro 的 `src/app.js` 被 entry-cache 编译掉，无法统计；未访问页面的顶层代码在启动时已被求值，行覆盖不是 0%。
 - `callFunction` 与 `mock.function` 会在小程序里执行传入的任意 JS，只对可信代码使用。
+- 手势是合成事件（touchstart / touchmove / touchend），不经过系统手势识别。
+- `callVm` 只在 uni-app 下可用，Taro 取不到组件实例，改用 `callFunction`。
+- uni-app 下 `callVm` 间歇性失败：出现过一次通过、随后三次 `selectComponent` 返回空（组件节点存在但取不到实例），原因未定位。依赖它的用例请先小规模验证，不稳定时改用 `callFunction`。
+- scroll-view 内部滚动、`network` 步骤依赖开发者工具以 `--remote-debugging-port` 启动；没开时这两类步骤会直接报错，页面级 `scroll` 不受影响。
+- `setData` 统计在页面挂载后才开始，首页初次渲染的调用统计不到，报告里标 `partial:true`。
 - 客户端取消请求后，按 MCP 协议服务不回包。
 
 ## 开发
@@ -157,8 +171,9 @@ wxmp_close_project
 pnpm install
 npm run build                  # 产出 dist/server.js（见「安装与注册」方式 1）
 pnpm start                     # 启动服务（stdio）
-node e2e.js <含 project.config.json 的项目目录> taro            # 41 项端到端检查
-node e2e.js <项目目录> taro --coverage                           # 53 项，多 12 项 JS 覆盖率检查
+node e2e.js <含 project.config.json 的项目目录> taro            # 53 项端到端检查
+node e2e.js <项目目录> uni                                   # 同样 53 项；callVm 一项见「已知限制」
+node e2e.js <项目目录> taro --coverage                           # 53 项，另含 12 项 JS 覆盖率检查
 pnpm pack                      # 打包
 ```
 

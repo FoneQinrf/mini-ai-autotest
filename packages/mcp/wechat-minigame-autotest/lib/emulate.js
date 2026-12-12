@@ -2,6 +2,85 @@
 // 用于验证布局适配、安全区与不同分辨率下的触控命中。
 const { sleep } = require('./driver')
 
+// 设备模拟生效后同步到 wx 的系统信息接口。注入状态与 wx API 故障注入共用同一个对象，
+// 因此 wxgame_inject {action:"restore"} 也能一并还原这里的包装
+const SYSINFO_APIS = ['getSystemInfoSync', 'getWindowInfo', 'getSystemInfo']
+const SYSINFO_INSTALL = (m) => `(() => {
+  const root = (typeof globalThis !== 'undefined') ? globalThis : GameGlobal
+  if (typeof wx === 'undefined' || typeof wx.getSystemInfoSync !== 'function') return JSON.stringify({ ok: false, reason: 'no wx' })
+  const S = root.__autoTestInject || (root.__autoTestInject = { orig: {}, patched: [], calls: [] })
+  S.orig = S.orig || {}
+  S.patched = S.patched || []
+  const m = ${JSON.stringify(m)}
+  const merge = (info) => {
+    if (!info || typeof info !== 'object') return info
+    const out = Object.assign({}, info, {
+      windowWidth: m.width, windowHeight: m.height,
+      screenWidth: m.width, screenHeight: m.height, pixelRatio: m.dpr
+    })
+    const sa = info.safeArea
+    if (sa && typeof sa === 'object') {
+      // 保留原来的上下左右内缩距离，按新窗口尺寸重算安全区矩形
+      const bottomInset = Math.max(0, (info.windowHeight || m.height) - sa.bottom)
+      const rightInset = Math.max(0, (info.windowWidth || m.width) - sa.right)
+      out.safeArea = Object.assign({}, sa, {
+        right: Math.max(sa.left, m.width - rightInset),
+        bottom: Math.max(sa.top, m.height - bottomInset),
+        width: m.width - sa.left - rightInset,
+        height: m.height - sa.top - bottomInset
+      })
+    }
+    return out
+  }
+  const patched = []
+  const failed = []
+  for (const name of ${JSON.stringify(SYSINFO_APIS)}) {
+    if (typeof wx[name] !== 'function') continue
+    // 重复同步时先卸掉上一层包装，保证 wrapper 里始终是原始实现
+    if (S.patched.indexOf(name) >= 0) { wx[name] = S.orig[name]; S.patched.splice(S.patched.indexOf(name), 1) }
+    const orig = wx[name]
+    let wrapper
+    if (name === 'getSystemInfo') {
+      wrapper = function (opt) {
+        const o = opt && typeof opt === 'object' ? opt : {}
+        const w = Object.assign({}, o)
+        if (typeof o.success === 'function') w.success = (res) => o.success(merge(res))
+        if (typeof o.complete === 'function') w.complete = (res) => o.complete(merge(res))
+        return orig.call(wx, w)
+      }
+    } else {
+      wrapper = function () { return merge(orig.apply(wx, arguments)) }
+    }
+    try {
+      wx[name] = wrapper
+      if (wx[name] === wrapper) { S.orig[name] = orig; S.patched.push(name); patched.push(name) } else failed.push(name)
+    } catch (e) { failed.push(name) }
+  }
+  return JSON.stringify({ ok: patched.length > 0, patched, failed })
+})()`
+
+// 把模拟的窗口尺寸与 DPR 同步到 wx.getSystemInfoSync / getWindowInfo / getSystemInfo
+async function syncSysInfo(driver, metrics) {
+  const raw = await driver.eval(SYSINFO_INSTALL({ width: Math.round(metrics.width), height: Math.round(metrics.height), dpr: metrics.dpr }))
+  return typeof raw === 'string' ? JSON.parse(raw) : raw
+}
+
+async function restoreSysInfo(driver) {
+  return driver.eval(`(() => {
+    const root = (typeof globalThis !== 'undefined') ? globalThis : GameGlobal
+    const S = root.__autoTestInject
+    if (!S || typeof wx === 'undefined') return JSON.stringify({ restored: [] })
+    const restored = []
+    for (const name of ${JSON.stringify(SYSINFO_APIS)}) {
+      const i = S.patched.indexOf(name)
+      if (i < 0) continue
+      try { wx[name] = S.orig[name]; restored.push(name) } catch (e) {}
+      S.patched.splice(i, 1)
+    }
+    return JSON.stringify({ restored })
+  })()`)
+}
+
 const PRESETS = {
   iphone6: { width: 375, height: 667, dpr: 2, mobile: true },
   iphone12: { width: 390, height: 844, dpr: 3, mobile: true },
@@ -53,6 +132,10 @@ async function apply(driver, opts = {}) {
   }
 
   const anomalies = []
+  // 同步 wx 的系统信息，否则游戏按 wx.getWindowInfo 读到的仍是模拟前的窗口尺寸
+  const sys = await syncSysInfo(driver, m).catch((e) => ({ ok: false, error: e.message }))
+  if (sys && !sys.ok && !sys.error) anomalies.push({ at: new Date().toISOString(), kind: 'sysinfo_unsynced', brief: 'wx 的系统信息接口不可用，设备模拟的尺寸没有同步到 wx API' })
+  if (sys && sys.failed && sys.failed.length) anomalies.push({ at: new Date().toISOString(), kind: 'sysinfo_unsynced', brief: 'wx 系统信息接口不可写，未同步：' + sys.failed.join(' / ') })
   if (hash && hash.mean != null && hash.mean < 8 && hash.std < 5) {
     anomalies.push({ at: new Date().toISOString(), kind: 'black_screen', brief: `切换到 ${m.width}x${m.height} 后画面近全黑`, mean: +hash.mean.toFixed(1), std: +hash.std.toFixed(1) })
   }
@@ -68,12 +151,14 @@ async function apply(driver, opts = {}) {
     touchOffset: { x: layout.offsetX, y: layout.offsetY },
     calibrated: !!calibrated,
     screen: hash,
+    sysInfo: sys && sys.patched ? { patched: sys.patched, failed: sys.failed || [] } : sys,
     anomalyCount: anomalies.length,
     anomalies
   }
 }
 
 async function restore(driver) {
+  await restoreSysInfo(driver).catch(() => null)
   await driver.cdp.send('Emulation.clearDeviceMetricsOverride')
   await sleep(300)
   await driver.installProbe().catch(() => null)
@@ -113,7 +198,8 @@ async function safeArea(driver, opts = {}) {
         width: rect ? rect.width : c.width,
         height: rect ? rect.height : c.height
       } : null,
-      inner: { width: innerWidth, height: innerHeight }
+      // 小游戏上下文里的 innerWidth / innerHeight 恒为 1，实际视口以画布的页面尺寸为准
+      inner: c && rect && rect.width > 1 ? { width: rect.width, height: rect.height } : { width: innerWidth, height: innerHeight }
     })
   })()`)
   const info = typeof raw === 'string' ? JSON.parse(raw) : raw
@@ -196,4 +282,4 @@ async function rotate(driver, opts = {}) {
   }
 }
 
-module.exports = { apply, restore, info, safeArea, rotate, PRESETS }
+module.exports = { apply, restore, info, safeArea, rotate, syncSysInfo, restoreSysInfo, PRESETS }

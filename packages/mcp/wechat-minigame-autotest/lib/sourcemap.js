@@ -34,6 +34,7 @@ class SourceResolver {
     this._sources = new Map()     // scriptId -> 转译源码
     this._consumers = new Map()   // scriptId -> Promise<SourceMapConsumer|null>
     this._contentCache = new Map()
+    this._lineStarts = new Map() // scriptId -> 每行首字符的偏移量，偏移量转行列时二分查找用
     this._off = null
     this.started = false
   }
@@ -107,18 +108,33 @@ class SourceResolver {
   }
 
   // 偏移量 -> 转译文件的 1-based 行列
-  async _lineColAt(script, offset) {
+  // 行首偏移量按脚本缓存（源码本身也缓存），多次查询时用二分查找，不再每次从头扫到偏移量
+  async _lineStartOf(script) {
+    if (this._lineStarts.has(script.scriptId)) return this._lineStarts.get(script.scriptId)
+    let starts = null
     const src = await this.getScriptSource(script)
-    if (!src) return null
-    let line = 1
-    let lineStart = 0
-    for (let i = 0; i < offset && i < src.length; i++) {
-      if (src.charCodeAt(i) === 10) {
-        line += 1
-        lineStart = i + 1
+    if (src) {
+      starts = [0]
+      for (let i = 0; i < src.length; i++) {
+        if (src.charCodeAt(i) === 10) starts.push(i + 1)
       }
     }
-    return { line, column: Math.max(0, offset - lineStart) }
+    this._lineStarts.set(script.scriptId, starts)
+    return starts
+  }
+
+  async _lineColAt(script, offset) {
+    const starts = await this._lineStartOf(script)
+    if (!starts) return null
+    // 找最后一个不大于 offset 的行首
+    let lo = 0
+    let hi = starts.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (starts[mid] <= offset) lo = mid
+      else hi = mid - 1
+    }
+    return { line: lo + 1, column: Math.max(0, offset - starts[lo]) }
   }
 
   // 偏移量 -> 原始文件位置（1-based 行列）

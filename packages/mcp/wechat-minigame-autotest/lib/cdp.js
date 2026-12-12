@@ -2,6 +2,7 @@
 // 与具体游戏无关：上下文靠 GameGlobal 探测，状态读取交给上层表达式
 const WebSocket = require('ws')
 const http = require('http')
+const path = require('path')
 
 // 只认小游戏渲染页，避免连到开发者工具自身的 webview / 插件页。
 // 地址形如 /game/gamePage.html（旧版）或 /game/s0/_sessionId/simulator-app-session-s0/gamePage.html（新版多会话）
@@ -32,21 +33,75 @@ async function listTargets(port = 9222) {
   return httpGetJSON(port, '/json/list')
 }
 
+// 某个工程当前打开着的工程窗口目标（按工程窗口地址里的 projectpath 匹配）
+function projectWindows(targets, projectRoot) {
+  const root = path.resolve(projectRoot)
+  return targets.filter((t) => {
+    const p = t.type === 'page' ? parseProjectPath(t.url || '') : null
+    return p && path.resolve(p) === root
+  })
+}
+
+// 同一个工程同时开着多个窗口时，各窗口各有一份本地存储，会互相覆盖，写入的存档重启后读到的可能是旧值。
+// 命令行 close 只能关掉最近打开的那个窗口，这里把该工程残留的工程窗口逐个关掉，返回关掉的数量
+async function closeProjectWindows(projectRoot, { port = 9222, timeoutMs = 5000 } = {}) {
+  let closed = 0
+  const deadline = Date.now() + 30000
+  while (Date.now() < deadline) {
+    const targets = await listTargets(port).catch(() => [])
+    const win = projectWindows(targets, projectRoot)[0]
+    if (!win || !win.webSocketDebuggerUrl) break
+    await new Promise((resolve) => {
+      const ws = new WebSocket(win.webSocketDebuggerUrl, { perMessageDeflate: false })
+      const done = () => {
+        try {
+          ws.close()
+        } catch (e) {
+          // 忽略
+        }
+        resolve()
+      }
+      const timer = setTimeout(done, timeoutMs)
+      ws.once('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: '(() => { setTimeout(() => window.close(), 10); return true })()', returnByValue: true } })))
+      ws.on('message', (raw) => {
+        let msg = null
+        try {
+          msg = JSON.parse(raw.toString())
+        } catch (e) {
+          return
+        }
+        if (!msg.id) return
+        closed += 1
+        clearTimeout(timer)
+        done()
+      })
+      ws.once('error', () => {
+        clearTimeout(timer)
+        done()
+      })
+    })
+    await sleep(1500)
+  }
+  return closed
+}
+
 // 工程窗口目标形如 file://.../electron-project.html?projectpath=%2FUsers%2Fxxx%2Fgame
 // 解析出被测工程根目录，用于把产物写进被测工程
 // 从工程窗口 URL 解析被测工程根目录。
 // 多工程窗口同时打开时，按附着的 gamePage 会话号（/game/sN/）与工程窗口 devid=sN 配对，
 // 保证产物目录跟着「实际测试的那个游戏」走；配对不上才回退第一个工程窗口。
+function parseProjectPath(url) {
+  const m = /electron-project\.html\?.*projectpath=([^&]+)/.exec(url || '')
+  if (!m) return null
+  try {
+    const p = decodeURIComponent(m[1])
+    if (p && p.startsWith('/')) return p
+  } catch (e) {}
+  return null
+}
+
 function findProjectPath(targets, gamePageUrl) {
-  const parse = (url) => {
-    const m = /electron-project\.html\?.*projectpath=([^&]+)/.exec(url)
-    if (!m) return null
-    try {
-      const p = decodeURIComponent(m[1])
-      if (p && p.startsWith('/')) return p
-    } catch (e) {}
-    return null
-  }
+  const parse = parseProjectPath
   const session = gamePageUrl ? (/\/game\/s(\d+)\//.exec(gamePageUrl) || [])[1] : null
   if (session != null) {
     for (const t of targets) {
@@ -92,9 +147,29 @@ class CdpClient {
     ws.on('error', (e) => this.emit('transportError', e))
   }
 
-  static async attach({ port = 9222, match = DEFAULT_MATCH, timeoutMs = 8000, contextExpr = null } = {}) {
+  // 传入 projectRoot 时只附着该工程的渲染页：多个工程窗口同时打开时，「第一个渲染页」可能是别的游戏，
+  // 工程重启期间（本工程的窗口还没出现）尤其容易附着到别的游戏上。找不到该工程的窗口时直接报错，不回退到别的游戏
+  static async attach({ port = 9222, match = DEFAULT_MATCH, timeoutMs = 8000, contextExpr = null, projectRoot = null } = {}) {
     const targets = await listTargets(port)
-    const target = targets.find((t) => t.webSocketDebuggerUrl && match.test(t.url || ''))
+    let target = null
+    if (projectRoot) {
+      const root = path.resolve(projectRoot)
+      const sessions = new Set()
+      for (const t of targets) {
+        const url = t.url || ''
+        const p = parseProjectPath(url)
+        const sid = (/[?&](?:devid|winId)=s(\d+)\b/.exec(url) || [])[1]
+        if (p && path.resolve(p) === root && sid != null) sessions.add(sid)
+      }
+      target = targets.find(
+        (t) => t.webSocketDebuggerUrl && match.test(t.url || '') && sessions.has((/\/game\/s(\d+)\//.exec(t.url) || [])[1])
+      )
+      if (!target) {
+        throw new Error(`工程 ${root} 的小游戏渲染页还没有出现：工程窗口可能尚未打开，或游戏还在启动`)
+      }
+    } else {
+      target = targets.find((t) => t.webSocketDebuggerUrl && match.test(t.url || ''))
+    }
     if (!target) {
       const brief = targets.map((t) => `${t.type} ${t.url}`).join('\n  ')
       throw new Error(
@@ -253,10 +328,22 @@ class CdpClient {
       if (G.canvas) s += 4
       if (G.__main) s += 2
       if (G.__autoTestProbe || G.__autoTestRender) s += 2
-    }
-    var engines = ['cc', 'Laya', 'egret', 'PIXI', 'BABYLON', 'Phaser', 'THREE']
-    for (var i = 0; i < engines.length; i++) {
-      try { if (typeof globalThis !== 'undefined' && globalThis[engines[i]]) { s += 3; break } } catch (e) {}
+      // 开发者工具会给每个游戏页注入一份不完整的全局 PIXI，所以引擎只看挂在 GameGlobal 上的那一份
+      var engines = ['cc', 'Laya', 'egret', 'BABYLON', 'Phaser', 'THREE']
+      for (var i = 0; i < engines.length; i++) {
+        try { if (G[engines[i]]) { s += 3; break } } catch (e) {}
+      }
+      try { if (G.PIXI && G.PIXI.Application) s += 3 } catch (e) {}
+      // 游戏代码把应用实例（带 stage 与 renderer）挂在全局上，说明游戏代码在这个上下文里执行过
+      try {
+        var keys = Object.keys(G)
+        if (keys.length < 500) {
+          for (var k = 0; k < keys.length; k++) {
+            var v = G[keys[k]]
+            if (v && typeof v === 'object' && v.stage && v.renderer) { s += 6; break }
+          }
+        }
+      } catch (e) {}
     }
     try {
       if (typeof wx !== 'undefined' && typeof wx.createCanvas === 'function') s += 1
@@ -435,4 +522,4 @@ async function waitForTarget({ port = 9222, match = DEFAULT_MATCH, timeoutMs = 1
   return null
 }
 
-module.exports = { CdpClient, listTargets, DEFAULT_MATCH, waitForTarget, sleep }
+module.exports = { CdpClient, listTargets, DEFAULT_MATCH, waitForTarget, sleep, projectWindows, closeProjectWindows }

@@ -117,6 +117,7 @@ async function main() {
       'wxgame_checkpoint',
       'wxgame_emulate',
       'wxgame_node_tree',
+      'wxgame_state_graph',
       'wxgame_node_find',
       'wxgame_node_tap',
       'wxgame_node_hittest',
@@ -127,7 +128,7 @@ async function main() {
     const missing = need.filter((n) => !names.includes(n))
     check(
       'tools/list 工具齐全',
-      missing.length === 0 && names.length === 40,
+      missing.length === 0 && names.length === 41,
       `${names.length} 个${missing.length ? '，缺: ' + missing.join(',') : ''}`
     )
 

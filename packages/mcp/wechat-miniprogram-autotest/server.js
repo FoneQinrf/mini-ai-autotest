@@ -9,15 +9,19 @@ const net = require('net')
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
 const { z } = require('zod')
-const { Automator, norm, trim } = require('./lib/automator')
+const { Automator, norm, trim, sleep } = require('./lib/automator')
 const { SourceMapper } = require('./lib/sourcemap')
 const { runSteps, validateSteps, coverage, visit, flushHooks } = require('./lib/steps')
 const { writeReport } = require('./lib/report')
 const { LongShot } = require('./lib/longshot')
 const { JsCoverage, debugVersion, NO_DEBUG_PORT } = require('./lib/jscov')
+const { NetworkEmulator } = require('./lib/network')
+const { loadScenario, compile } = require('./lib/scenario')
+const behavior = require('./lib/behavior')
+const design = require('./lib/design')
 
 const SERVER_NAME = 'wechat-miniprogram-autotest-mcp-server'
-const SERVER_VERSION = '0.4.0'
+const SERVER_VERSION = '0.6.0'
 const CLI = process.env.WECHAT_DEVTOOLS_CLI || '/Applications/wechatwebdevtools.app/Contents/MacOS/cli'
 const DEFAULT_PORT = 9420
 const DEFAULT_DEBUG_PORT = 9222 // 开发者工具远程调试端口（JS 覆盖率用）
@@ -57,6 +61,7 @@ function applyArtifactsDir(projectRoot) {
 }
 const LIMIT = 25000      // 单次工具返回的字符上限
 const MAX_STEPS = 200    // wxmp_run_steps 单批步骤数上限
+const MAX_RERUN = 10     // rerun 上限
 const MAX_RECORDS = 2000 // 会话内异常 / 日志条数上限（超出丢最旧的）
 const TRUNC_NOTE = '输出超过 25000 字符上限，已精简（去掉明细字段，只保留部分条目）。需要完整内容请缩小范围（分页、拆小批次），或用 wxmp_generate_report 生成报告后查看文件。'
 
@@ -122,7 +127,7 @@ function newState() {
 }
 function clearRecords() { state.cases = []; state.exceptions = []; state.logs = [] }
 function ctxOf() {
-  return { artifactsDir: ARTIFACTS_DIR, shotsDir: path.join(ARTIFACTS_DIR, 'shots'), auto: S.auto, mapper: S.mapper, appPages: S.pages, runSeq: ++state.seq, jsCoverage: !!S.jsCoverage, ...state.cov }
+  return { artifactsDir: ARTIFACTS_DIR, shotsDir: path.join(ARTIFACTS_DIR, 'shots'), auto: S.auto, mapper: S.mapper, appPages: S.pages, runSeq: ++state.seq, jsCoverage: !!S.jsCoverage, net: S.net, ...state.cov }
 }
 // 把通道里攒着的异常 / 日志收进会话记录（钩子里攒的异步异常也在这里取出）
 async function absorbLogs() {
@@ -179,6 +184,7 @@ async function recover() {
 async function shutdown(prev) {
   try { prev.auto && prev.auto.close() } catch (e) { /* 忽略 */ }
   if (prev.jsCoverage) prev.jsCoverage.close()
+  if (prev.net) { await prev.net.restore().catch(() => null); prev.net.close() }
   S = null
   await closeProject(prev.ideProject, prev.port)
 }
@@ -259,6 +265,11 @@ const STEP_FIELDS = `steps 每项 {action, ...参数}。通用字段：expectExc
 - switch {selector}  仅 switch
 - trigger {selector, type?: change, detail?}  picker/radio-group/checkbox-group 等
 - slide {selector, value}  仅 slider
+- 以上五个及 longpress / swipe / waitFor / assertText 可带 text?（文本包含）与 index?（从 0 起）缩小范围：selector 命中多个时先按 text 过滤再取第 index 个
+- longpress {selector, duration?: 700}  长按（触发 longpress 事件）
+- swipe {selector, direction?: up|down|left|right, distance?: 80, duration?: 300}  从元素中心滑动（派发 touchstart/touchmove/touchend）
+- scroll {selector?, x?: 0, y?: 0}  滚动。不带 selector 是页面级滚动；带 selector 滚动该 scroll-view 内部（依赖开发者工具以 --remote-debugging-port 启动）
+- network {mode: online|offline|throttle|block, latencyMs?, downloadKbps?, uploadKbps?, block?}  网络模拟（真实生效于 wx.request 等网络请求）。throttle 至少给 latencyMs/downloadKbps/uploadKbps 之一；block 必须给 block（URL 通配符数组）。依赖 --remote-debugging-port；用完切回 online
 - back / wait {ms≤30000} / waitFor {selector, timeout?: 8000, gone?: true}（接口返回后才渲染的节点必加）
 - assertText {selector, contains|equals|matches|missing|notEmpty 五选一}  断言渲染文本（推荐）
 - assertExists {selector} / assertMissing {selector} / assertPage {path} / assertStorage {key, equals?}
@@ -266,6 +277,7 @@ const STEP_FIELDS = `steps 每项 {action, ...参数}。通用字段：expectExc
 - mock {method, result|reject|function 三选一, delay?} / restore {method} / restoreAll
 - callFunction {fn, args?}  在小程序里执行 JS。uni-app 可用 getCurrentPages().pop().$vm 访问页面实例
 - callWx {method, args?} / setStorage {key, value}
+- callVm {selector, method, args?}  调用组件实例的方法（selector 为组件在页面上的 class/id）。仅 uni-app 支持；Taro 取不到组件实例，用 callFunction 代替
 - screenshot {name?}
 参数写错（未知字段、缺必填、类型不对）整批不执行并逐条报错。选择器只支持 #id、.class、标签；[data-*] 与复杂 xpath 不可用。
 任何步骤出现未预期的页面异常都会判 FAIL。
@@ -283,7 +295,9 @@ const StepOut = z.object({
 })
 const RunOut = {
   ok: B, title: STR, summary: z.object({ steps: N, passed: N, failed: N }), steps: z.array(StepOut), coverage: z.unknown().optional(),
-  cancelled: B.optional(), timedOut: B.optional(), recovered: B.optional(), ...TAIL
+  cancelled: B.optional(), timedOut: B.optional(), recovered: B.optional(),
+  passRate: N.optional(), reruns: N.optional(), failedRuns: z.array(N).optional(), runs: z.array(z.object({ run: N, ok: B, failed: N, isolation: STR.optional() })).optional(),
+  setData: z.object({ calls: N, bytes: N, maxBytes: N, partial: B }).optional(), ...TAIL
 }
 const PageOut = { total: N, limit: N, offset: N, hasMore: B, nextOffset: N.nullable(), items: z.array(z.unknown()) }
 
@@ -298,11 +312,15 @@ function paginate(list, limit, offset) {
 const cell = (v, n = 200) => trim(v === undefined || v === null || v === '' ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v), n).replace(/\|/g, '\\|').replace(/\s+/g, ' ')
 const covLine = (c) => (c ? `访问覆盖率：页面 ${c.pages.visited}/${c.pages.defined} · 元素 ${c.elements.touched}/${c.elements.reachable}${c.elements.pct === null ? '' : `（${c.elements.pct}%，仅统计已访问页面上可定位的元素）`}` : '')
 
+const fmtBytes = (n) => (n >= 1024 ? (n / 1024).toFixed(1) + 'KB' : n + 'B')
+
 function mdRun(r) {
   const head = [`**${r.title}** — ${r.summary.steps} 步 · 通过 ${r.summary.passed} · 失败 ${r.summary.failed}`]
   if (r.cancelled) head.push('已取消')
   if (r.timedOut) head.push('超出总超时')
   if (r.recovered) head.push('执行中重开过项目')
+  if (r.reruns) head.push(`重跑 ${r.reruns} 次 · 通过率 ${Math.round(r.passRate * 100)}%${r.failedRuns && r.failedRuns.length ? ` · 失败于第 ${r.failedRuns.join('、')} 次` : ''}${r.runs && r.runs.some((x) => x.isolation === 'off') ? ' · 未隔离' : ''}`)
+  if (r.setData) head.push(`setData ${r.setData.calls} 次 / ${fmtBytes(r.setData.bytes)}${r.setData.partial ? '（首页挂载前的未计入）' : ''}`)
   const lines = [head.join(' · '), '', '| # | action | 目标 | 状态 | 说明 |', '|---|---|---|---|---|']
   for (const s of r.steps) {
     const exc = (s.exceptions || []).map((e) => `${e.expected ? '(预期) ' : ''}${e.message}${e.source ? ` @ ${e.source.file}:${e.source.line}` : ''}`).join('; ')
@@ -348,6 +366,8 @@ function mdReport(r) {
   if (cov) lines.push(`- ${cov}`)
   if (s.jsCoverage) lines.push(mdJsCoverage(s.jsCoverage))
   if (s.jsCoverageError) lines.push(`- ⚠ JS 覆盖率统计失败：${s.jsCoverageError}`)
+  if (s.stability && s.stability.rerunCases) lines.push(`- 重跑稳定性：${s.stability.rerunCases} 个用例 · 稳定 ${s.stability.stable} · 偶发失败 ${s.stability.flaky} · 稳定失败 ${s.stability.alwaysFailed}`)
+  if (s.setData && s.setData.cases) lines.push(`- setData：${s.setData.calls} 次 / ${fmtBytes(s.setData.bytes)}，单次最大 ${fmtBytes(s.setData.maxBytes)}${s.setData.partial ? '（首页挂载前的未计入）' : ''}`)
   lines.push(`- 用例与异常记录${r.recordsCleared ? '已清空' : '仍保留，可继续执行后再次生成'}`)
   if (r.note) lines.push('', `> ${r.note}`)
   return lines.join('\n')
@@ -364,12 +384,29 @@ function mdJsCoverage(js) {
   return lines.join('\n')
 }
 
+// 重跑稳定性：按同一次 runCase 的各次执行分组
+function stabilityOf(cases) {
+  const groups = new Map()
+  for (const c of cases) if (c.group !== undefined) groups.set(c.group, [...(groups.get(c.group) || []), c])
+  const list = [...groups.values()].map((g) => ({
+    title: g[0].title, reruns: g.length,
+    passRate: +(g.filter((c) => c.steps.every((s) => s.status === 'PASS')).length / g.length).toFixed(2),
+    runs: g.map((c) => ({ run: c.rerun.n, ok: c.steps.every((s) => s.status === 'PASS'), isolation: c.isolation || undefined, failedSteps: c.steps.filter((s) => s.status !== 'PASS').map((s) => s.i) }))
+  }))
+  const all = cases.map((c) => c.setData).filter(Boolean)
+  return {
+    stability: { rerunCases: list.length, stable: list.filter((x) => x.passRate === 1).length, flaky: list.filter((x) => x.passRate > 0 && x.passRate < 1).length, alwaysFailed: list.filter((x) => x.passRate === 0).length, cases: list },
+    setData: { cases: all.length, calls: all.reduce((n, x) => n + x.calls, 0), bytes: all.reduce((n, x) => n + x.bytes, 0), maxBytes: all.reduce((n, x) => Math.max(n, x.maxBytes), 0), partial: all.some((x) => x.partial) }
+  }
+}
+
 // 精简版：超出上限时用（去掉明细与清单，只留结论性字段）
 const covBrief = (c) => (c ? { pages: { defined: c.pages.defined, visited: c.pages.visited }, elements: { reachable: c.elements.reachable, touched: c.elements.touched, pct: c.elements.pct }, note: c.note } : undefined)
 const jsBrief = (js) => (js ? { ...js, files: js.files.slice(0, 15).map((f) => ({ file: f.file, lines: f.lines.pct + '%', branches: f.branches.pct + '%', functions: f.functions.pct + '%', uncoveredLines: f.uncoveredLines })) } : undefined)
-const shrinkReport = (r) => ({ ...r, summary: { ...r.summary, coverage: covBrief(r.summary.coverage), jsCoverage: jsBrief(r.summary.jsCoverage) } })
+const shrinkReport = (r) => ({ ...r, summary: { ...r.summary, coverage: covBrief(r.summary.coverage), jsCoverage: jsBrief(r.summary.jsCoverage), stability: r.summary.stability && { ...r.summary.stability, cases: r.summary.stability.cases.map((c) => ({ title: c.title, reruns: c.reruns, passRate: c.passRate })) } } })
 const shrinkRun = (r) => ({
   ok: r.ok, title: r.title, summary: r.summary, coverage: covBrief(r.coverage),
+  passRate: r.passRate, reruns: r.reruns, failedRuns: r.failedRuns, runs: r.runs && r.runs.map((x) => ({ run: x.run, ok: x.ok, failed: x.failed })),
   steps: r.steps.map((s) => ({ i: s.i, action: s.action, target: s.target, status: s.status, message: s.message })),
   cancelled: r.cancelled, timedOut: r.timedOut, recovered: r.recovered, pagesChecked: r.pagesChecked
 })
@@ -388,7 +425,82 @@ const RW = (o = {}) => ({ readOnlyHint: false, destructiveHint: false, idempoten
 
 const stepErrMsg = (errs) => '步骤参数有误，未执行任何步骤：\n' + errs.map((e) => '- ' + e).join('\n')
 
-async function runCase({ title, steps, input, stopOnFail, timeoutMs }, extra) {
+// 重跑前的隔离：还原全部 mock 与网络状态、回到入口页。isolation 为步骤数组时改为执行这些步骤
+async function isolate(isolation) {
+  if (Array.isArray(isolation)) { await runSteps(S.auto, ctxOf(), isolation, {}); return 'steps' }
+  if (S.net && S.net.active) await S.net.restore()
+  await S.auto.restoreAll()
+  await S.auto.navigate('reLaunch', '/' + S.entry)
+  state.cov.lastPageId = null
+  return 'default'
+}
+
+const mapSteps = (list) => list.map((s) => ({
+  i: s.i, action: s.action, target: s.target, status: s.status, message: s.message, hint: s.hint, detail: s.detail, screenshot: s.screenshot, ms: s.ms,
+  exceptions: (s.exceptions || []).map(briefExc)
+}))
+
+// 一个用例；rerun > 1 时重复执行，每次重跑前重新隔离（isolation !== false）
+// 第一个失败步骤：场景结果里只带这一点，完整步骤看报告
+const firstFail = (steps) => { const f = steps.find((s) => s.status !== 'PASS'); return f ? { i: f.i, action: f.action, target: f.target, status: f.status, message: f.message, hint: f.hint } : undefined }
+const ScenarioOut = {
+  ok: B, scenario: STR, file: STR,
+  cases: z.array(z.object({ title: STR, ok: B, steps: N, passed: N, failed: N, passRate: N.optional(), reruns: N.optional(), failedRuns: z.array(N).optional(), firstFail: z.unknown().optional(), setData: z.unknown().optional() })),
+  summary: z.object({ cases: N, passed: N, failed: N, rerunCases: N }), coverage: z.unknown(), ...TAIL
+}
+const mdScenario = (r) => {
+  const s = r.summary
+  const pct = (x) => (x === undefined ? '-' : Math.round(x * 100) + '%')
+  const lines = [`**场景${r.scenario ? `「${r.scenario}」` : ''}**：${s.cases} 个用例 · 通过 ${s.passed} · 失败 ${s.failed}${s.rerunCases ? ` · 其中重跑检查 ${s.rerunCases} 个` : ''}`, '', '| 用例 | 结果 | 步骤 | 通过率 | setData 次数 | 首个失败 |', '|---|---|---|---|---|---|']
+  for (const c of r.cases) {
+    const f = c.firstFail
+    lines.push(`| ${c.title} | ${c.ok ? 'PASS' : 'FAIL'} | ${c.passed}/${c.steps} | ${c.reruns ? pct(c.passRate) + `（${c.reruns} 次）` : '-'} | ${c.setData ? c.setData.calls : '-'} | ${f ? `${f.i}. ${f.action} ${f.target}：${f.message}` : ''} |`)
+  }
+  return lines.join('\n')
+}
+const shrinkScenario = (r) => ({ ...r, cases: r.cases.map((c) => ({ title: c.title, ok: c.ok, steps: c.steps, failed: c.failed, passRate: c.passRate, reruns: c.reruns, firstFail: c.firstFail ? { i: c.firstFail.i, action: c.firstFail.action, message: c.firstFail.message } : undefined })) })
+
+const stamp = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+const PNG_WIDTH = (buf) => buf.length > 20 && buf.readUInt32BE(0) === 0x89504e47 ? buf.readUInt32BE(16) : 0 // PNG 的宽度在文件头第 16 字节
+
+// 页面内容区相对屏幕顶部的距离：自定义导航栏时为 0，否则是状态栏高度 + 导航栏高度（44）
+function navOffsetY(mpRoot, pagePath) {
+  const app = readJson(path.join(mpRoot, 'app.json')) || {}
+  const pg = readJson(path.join(mpRoot, pagePath + '.json')) || {}
+  if ((pg.navigationStyle || (app.window && app.window.navigationStyle)) === 'custom') return 0
+  let sb = 0
+  try {
+    // 小程序函数的返回值可能被序列化成字符串，最多解两层
+    let r = S.auto.callFunction('function () { var w = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync(); return JSON.stringify({ statusBarHeight: w.statusBarHeight }) }')
+    for (let i = 0; i < 2 && typeof r === 'string'; i++) r = JSON.parse(r)
+    sb = (r && r.statusBarHeight) || 0
+  } catch (e) { /* 读不到状态栏高度时用常见值 */ }
+  return (sb || 47) + 44
+}
+
+const mdDesign = (r) => {
+  if (!r.summary) {
+    const im = r.image || {}
+    return [`**设计图比对（图片，仅供参考）** ${r.design.source}`, '', `- 页面：${r.page}`, `- 像素差异：${im.diffRatio != null ? (im.diffRatio * 100).toFixed(2) + '%（' + im.changedPixels + ' 像素）' : im.error || '未比较'}${im.boundingBox ? `，差异区域 x=${im.boundingBox.x} y=${im.boundingBox.y} 宽${im.boundingBox.width} 高${im.boundingBox.height}` : ''}`, im.diffFile ? `- 差异图：${im.diffFile}` : '', '', `> ${r.note || ''}`].filter((l) => l !== '').join('\n')
+  }
+  const s = r.summary
+  const lines = [`**设计图比对** ${r.design.frame ? `「${r.design.frame.name}」${r.design.frame.width}×${r.design.frame.height} · ` : ''}${r.ok ? '通过' : '存在差异'}`, '', `- 页面：${r.page} · 缩放 ${r.scale.toFixed(2)} · 纵向偏移 ${r.offsetY}`, `- 还原度评分 **${s.score}**/100：位置与尺寸 ${s.compared ? s.passed + '/' + s.compared : '0/0'} 通过 · 文本 ${s.textRate == null ? '-' : s.textRate + '%'} · 字体颜色与字号 ${s.styleRate == null ? '-' : s.styleRate + '%'} · 未对应图层 ${s.unmatched} 个`]
+  if (r.globalOffset) lines.push(`- 多数图层整体偏移 x=${r.globalOffset.x} y=${r.globalOffset.y}（已单独剔除，不计入失败）`)
+  if (r.unmatched.length) lines.push(`- 未对应的图层：${r.unmatched.slice(0, 30).join('、')}${r.unmatched.length > 30 ? ' 等' : ''}`)
+  lines.push('', '| 图层 | 设计位置 | 实际位置 | 偏差 | 尺寸偏差 | 文本 | 结果 |', '|---|---|---|---|---|---|---|')
+  for (const x of r.rows.slice(0, 40)) {
+    const d = x.design, rt = x.runtime
+    const size = [x.dw == null ? null : '宽' + (x.dw > 0 ? '+' : '') + x.dw, x.dh == null ? null : '高' + (x.dh > 0 ? '+' : '') + x.dh].filter((v) => v != null).join(' ')
+    const text = x.text ? (x.text.ok ? '一致' : `不一致（实际「${x.text.actual}」）`) : ''
+    lines.push(`| ${x.layer} | ${d.x},${d.y} | ${rt.x},${rt.y} | ${x.dx >= 0 ? '+' : ''}${x.dx}, ${x.dy >= 0 ? '+' : ''}${x.dy} | ${size || '-'} | ${text} | ${x.ok ? 'PASS' : 'FAIL'} |`)
+  }
+  if (r.rows.length > 40) lines.push(`| …另有 ${r.rows.length - 40} 层 | | | | | | |`)
+  if (r.note) lines.push('', `> ${r.note}`)
+  return lines.join('\n')
+}
+const shrinkDesign = (r) => (r.rows ? { ...r, rows: r.rows.slice(0, 30).map((x) => ({ layer: x.layer, dx: x.dx, dy: x.dy, ok: x.ok, text: x.text && x.text.ok ? undefined : x.text })), unmatched: r.unmatched.slice(0, 30) } : r)
+
+async function runCase({ title, steps, input, stopOnFail, timeoutMs, rerun, isolation }, extra) {
   ensure()
   const ctx = ctxOf()
   // 取消信号 = 客户端取消 或 总超时，二者任一触发都中止后续步骤
@@ -398,20 +510,42 @@ async function runCase({ title, steps, input, stopOnFail, timeoutMs }, extra) {
   S.auto.signal = ctx.signal
   const token = extra && extra._meta && extra._meta.progressToken
   const onProgress = token === undefined ? null : (done, total, r) => extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message: `${r.i}. ${r.action} ${r.target} -> ${r.status}` } })
+  const total = Math.max(1, Math.min(MAX_RERUN, rerun || 1))
+  const runs = []
   let result
   try {
-    const list = await runSteps(S.auto, ctx, steps, { stopOnFail, onProgress })
-    // 被用户取消的用例没有结论：记录下来但报告不计入通过 / 失败
-    const cancelled = !!(extra && extra.signal && extra.signal.aborted)
-    state.cases.push({ title, at: Date.now(), steps: list, input: input || steps, cancelled })
+    for (let n = 1; n <= total; n++) {
+      let iso = null
+      if (n > 1) {
+        if (isolation === false) iso = 'off'
+        else iso = await isolate(isolation).then((v) => v, (e) => 'failed: ' + e.message)
+      }
+      const stat = {}
+      const list = await runSteps(S.auto, ctx, steps, { stopOnFail, onProgress, stat })
+      // 被用户取消的用例没有结论：记录下来但报告不计入通过 / 失败
+      const cancelled = !!(extra && extra.signal && extra.signal.aborted)
+      state.cases.push({ title, at: Date.now(), steps: list, input: input || steps, cancelled, group: total > 1 ? ctx.runSeq : undefined, rerun: total > 1 ? { n, total } : undefined, isolation: iso, setData: stat.setData || undefined })
+      runs.push({ ok: list.every((s) => s.status === 'PASS'), list, stat: stat.setData || null, cancelled, isolation: iso, summary: { steps: list.length, passed: list.filter((s) => s.status === 'PASS').length, failed: list.filter((s) => s.status !== 'PASS').length } })
+      // 通道已死或被取消：重跑没有意义
+      if (cancelled || ctrl.signal.aborted || list.some((s) => s.status === 'ERROR')) break
+    }
+    // 单次执行：原样返回。重跑：全部通过才算通过；有失败时返回第一次失败那次的步骤，作为不稳定证据
+    const pick = total === 1 ? runs[0] : runs.find((r) => !r.ok && !r.cancelled) || runs[runs.length - 1]
+    const avg = (f) => Math.round(runs.reduce((a, r) => a + f(r), 0) / runs.length)
     result = {
-      ok: list.every((s) => s.status === 'PASS'), title,
-      summary: { steps: list.length, passed: list.filter((s) => s.status === 'PASS').length, failed: list.filter((s) => s.status !== 'PASS').length },
-      steps: list.map((s) => ({
-        i: s.i, action: s.action, target: s.target, status: s.status, message: s.message, hint: s.hint, detail: s.detail, screenshot: s.screenshot, ms: s.ms,
-        exceptions: (s.exceptions || []).map(briefExc)
-      })),
-      cancelled, timedOut: ctrl.signal.aborted
+      summary: pick.summary, ok: pick.ok, title, steps: mapSteps(pick.list), cancelled: pick.cancelled, timedOut: ctrl.signal.aborted,
+      setData: runs.some((r) => r.stat) ? {
+        calls: avg((r) => (r.stat ? r.stat.calls : 0)), bytes: avg((r) => (r.stat ? r.stat.bytes : 0)),
+        maxBytes: runs.reduce((m, r) => Math.max(m, r.stat ? r.stat.maxBytes : 0), 0), partial: runs.some((r) => r.stat && r.stat.partial)
+      } : undefined
+    }
+    if (total > 1) {
+      const passed = runs.filter((r) => r.ok).length
+      Object.assign(result, {
+        ok: passed === total, passRate: +(passed / total).toFixed(2), reruns: runs.length,
+        failedRuns: runs.map((r, i) => (r.ok ? null : i + 1)).filter((v) => v !== null),
+        runs: runs.map((r, i) => ({ run: i + 1, ok: r.ok, failed: r.summary.failed, isolation: r.isolation || undefined }))
+      })
     }
   } finally { clearTimeout(timer); S.auto.signal = null }
   return afterRun(result, ctx)
@@ -439,7 +573,7 @@ const TOOLS = [
       const want = resolveProject(a.project)
       applyArtifactsDir(want.projectRoot)
       const port = a.port || (S && S.port) || DEFAULT_PORT
-      const debugPort = a.debugPort || DEFAULT_DEBUG_PORT
+      const debugPort = a.debugPort || (S && S.port === port && S.debugPort) || DEFAULT_DEBUG_PORT
       if (S && S.ideProject === want.ideProject && port === S.port && !S.auto.dead && !!S.jsCoverage === !!a.coverage) {
         await visit(ctxOf()).catch(() => null)
         await absorbLogs().catch(() => null)
@@ -449,7 +583,9 @@ const TOOLS = [
       if (a.coverage && !(await debugVersion(debugPort))) throw new Error(NO_DEBUG_PORT(debugPort))
       if (S) await shutdown(S)
       const app = appPages(want.mpRoot)
-      S = { ...want, port, ...app, auto: null, mapper: null, jsCoverage: null, coverageError: null }
+      S = { ...want, port, debugPort, ...app, auto: null, mapper: null, jsCoverage: null, coverageError: null, net: null }
+      // 网络模拟（network 步骤）与 scroll-view 滚动用的调试连接；活动状态记在会话的 net 字段
+      S.net = new NetworkEmulator({ port: debugPort, log: (m) => process.stderr.write('[net] ' + m + '\n') })
       state = newState()
       let auto, reused = false
       if (a.coverage) {
@@ -508,23 +644,209 @@ const TOOLS = [
   {
     name: 'wxmp_run_steps',
     title: '批量执行测试步骤',
-    description: '核心工具：按顺序批量执行测试步骤，每步给出 PASS/FAIL、实际值、异常与截图证据，结果计入会话记录与最终报告。步骤参数在执行前全量校验，写错则整批不执行。断言失败默认继续执行后续步骤（失败步骤自动截图）。单批最多 200 步、默认总超时 5 分钟，更长的用例拆成多批。\n\n' + STEP_FIELDS,
+    description: '核心工具：按顺序批量执行测试步骤，每步给出 PASS/FAIL、实际值、异常与截图证据，结果计入会话记录与最终报告。步骤参数在执行前全量校验，写错则整批不执行。断言失败默认继续执行后续步骤（失败步骤自动截图）。单批最多 200 步、默认总超时 5 分钟，更长的用例拆成多批。rerun 可重复执行多次检查稳定性（每次重跑前重新隔离），结果里带 setData 调用次数与数据量。\n\n' + STEP_FIELDS,
     annotations: RW(),
     input: {
       title: z.string().min(1).describe('用例名，写入报告'),
       steps: z.array(z.looseObject({ action: z.string().min(1) })).min(1).max(MAX_STEPS).describe('步骤数组，每项 {action, ...参数}'),
       stopOnFail: B.optional().describe('失败即停止后续步骤，默认 false'),
-      timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('整批步骤的总超时（毫秒），默认 300000'),
+      rerun: z.number().int().min(1).max(MAX_RERUN).optional().describe('重复执行次数，默认 1；大于 1 时返回 passRate、failedRuns 与每次的结果，全部通过才算通过'),
+      isolation: z.union([B, z.array(z.looseObject({ action: z.string().min(1) })).max(MAX_STEPS)]).optional().describe('重跑前如何隔离，默认 true（还原全部 mock 与网络状态、回到首页）。false 关闭；传步骤数组则改为执行这些步骤。用例依赖的 mock 要写进步骤里'),
+      timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('整批步骤的总超时（毫秒，含重跑），默认 300000'),
       format: FORMAT
     },
     output: RunOut,
     handler: async (a, extra) => {
       const errs = validateSteps(a.steps)
       if (errs.length) throw new Error(stepErrMsg(errs))
-      return runCase({ title: a.title, steps: a.steps, stopOnFail: !!a.stopOnFail, timeoutMs: a.timeoutMs ?? 300000 }, extra)
+      return runCase({ title: a.title, steps: a.steps, stopOnFail: !!a.stopOnFail, timeoutMs: a.timeoutMs ?? 300000, rerun: a.rerun, isolation: a.isolation }, extra)
     },
     markdown: mdRun,
     shrink: shrinkRun,
+  },
+  {
+    name: 'wxmp_run_scenario',
+    title: '执行场景用例集',
+    description: '按场景文件批量执行用例：文件把「前置 → 操作 → 断言」组织成 given / when / then，全局 given 对每个用例生效，每个用例的步骤 = 全局 given + 用例 given + when + then（步骤写法与 wxmp_run_steps 相同，执行前全量校验，写错则一个都不执行）。场景文件是纯 JSON：{name, given:[步骤], cases:[{title, given, when, then, rerun}]}。适合回归：一份文件反复跑，配合 rerun 检查稳定性。',
+    annotations: RW(),
+    input: {
+      file: STR.describe('场景文件绝对路径（JSON）'),
+      only: z.union([STR, z.array(STR)]).optional().describe('只执行标题包含这些关键字的用例'),
+      rerun: z.number().int().min(1).max(MAX_RERUN).optional().describe('每个用例的重复执行次数，覆盖用例里的 rerun；默认用例里的 rerun，没有则为 1'),
+      timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('每个用例的总超时（毫秒，含重跑），默认 300000'),
+      format: FORMAT
+    },
+    output: ScenarioOut,
+    handler: async (a, extra) => {
+      ensure()
+      const scenario = compile(loadScenario(a.file), { only: a.only, rerun: a.rerun })
+      if (scenario.errors) throw new Error(stepErrMsg(scenario.errors))
+      if (!scenario.cases.length) throw new Error(`only 没有匹配到用例（共 ${scenario.all} 个）。可用的用例标题：${compile(loadScenario(a.file)).cases.map((c) => `「${c.title}」`).join('')}`)
+      const cases = []
+      for (const c of scenario.cases) {
+        const r = await runCase({ title: c.title, steps: c.steps, input: c.steps, stopOnFail: false, timeoutMs: a.timeoutMs ?? 300000, rerun: c.rerun, isolation: true }, extra)
+        cases.push({ title: c.title, ok: r.ok, ...r.summary, passRate: r.passRate, reruns: r.reruns, failedRuns: r.failedRuns, firstFail: firstFail(r.steps), setData: r.setData })
+      }
+      return { ok: cases.every((c) => c.ok), scenario: scenario.name, file: a.file, cases, summary: { cases: cases.length, passed: cases.filter((c) => c.ok).length, failed: cases.filter((c) => !c.ok).length, rerunCases: cases.filter((c) => (c.reruns || 1) > 1).length }, coverage: coverage(ctxOf()) }
+    },
+    markdown: mdScenario,
+    shrink: shrinkScenario,
+  },
+  {
+    name: 'wxmp_plan_behavior',
+    title: '生成行为测试实施方案',
+    description: '生成《行为测试实施方案》：扫描工程里的单元测试，逐页打开页面采集可交互元素，产出一份含可执行用例 JSON 的 Markdown 文档。每条用例分三类：页面基线（打开页面不报异常，可直接执行）、单元测试转换（操作与预期待补充）。文档需要用户审核后才能执行（见 wxmp_run_behavior）。',
+    annotations: RW(),
+    input: {
+      pages: z.array(STR).optional().describe('只采集这些页面的元素（默认 app.json 里的全部页面，最多 30 个）'),
+      inspectPages: B.optional().describe('是否逐页打开页面采集可交互元素，默认 true（会依次打开各页面再回到当前页）；传 false 则文档里不含元素清单'),
+      format: FORMAT
+    },
+    output: {
+      ok: B, file: STR, project: STR, framework: STR, pages: z.array(STR),
+      unitTests: z.object({ files: N, cases: N, active: N }), cases: z.object({ total: N, ready: N, draft: N }),
+      pageElements: z.record(STR, N.nullable()), note: STR, ...TAIL
+    },
+    handler: async (a) => {
+      ensure()
+      // 采集元素要逐页打开页面：期间产生的日志和异常不属于测试结果，采集完还原记录
+      const keep = { exc: state.exceptions.length, logs: state.logs.length }
+      const tests = behavior.scanUnitTests(S.srcRoot)
+      let pages = a.pages ? S.pages.filter((p) => a.pages.includes(p)) : S.pages
+      const pageEls = {}
+      try {
+        if (a.inspectPages !== false) {
+          const start = await S.auto.top().catch(() => null)
+          for (const p of pages.slice(0, 30)) {
+            try {
+              await S.auto.navigate(S.tabs.includes(p) ? 'switchTab' : 'reLaunch', '/' + p)
+              await sleep(600)
+              const info = await S.auto.inspect()
+              pageEls[p] = info.elements.filter((e) => e.selector).map((e) => ({ tag: e.tag, selector: e.selector, text: e.text }))
+            } catch (e) { pageEls[p] = null }
+          }
+          if (start) await S.auto.navigate('reLaunch', '/' + norm(start.path)).catch(() => null)
+        }
+      } finally { state.exceptions.length = keep.exc; state.logs.length = keep.logs }
+      const planFile = path.join(ARTIFACTS_DIR, 'plans', 'behavior-plan-' + stamp() + '.md')
+      const md = behavior.buildPlanMd({ project: S.projectRoot, framework: S.framework, tests, pages, pageEls, isTab: (p) => S.tabs.includes(p), planFile })
+      fs.mkdirSync(path.dirname(planFile), { recursive: true })
+      fs.writeFileSync(planFile, md)
+      const plan = behavior.parsePlan(planFile)
+      const ready = plan.cases.filter((c) => !behavior.isDraft(c)).length
+      return {
+        ok: true, file: planFile, project: S.projectRoot, framework: S.framework, pages,
+        unitTests: { files: tests.files.length, cases: tests.cases.length, active: tests.cases.filter((c) => !c.skipped).length },
+        cases: { total: plan.cases.length, ready, draft: plan.cases.length - ready },
+        pageElements: Object.fromEntries(pages.map((p) => [p, pageEls[p] ? pageEls[p].length : null])),
+        note: '方案已生成，需要用户审核。把用例清单和待补充项展示给用户；用户确认或补充后调用 wxmp_run_behavior {file, approved: true} 执行。未获确认不要执行。'
+      }
+    },
+    markdown: (r) => {
+      const lines = [`**行为测试实施方案已生成**：${r.file}`, '', `- 工程：${r.project}（${r.framework}）`, `- 单元测试：${r.unitTests.files} 个文件 · ${r.unitTests.cases} 条用例${r.unitTests.files ? '' : '（未发现单元测试）'}`, `- 行为用例：${r.cases.total} 条，可直接执行 ${r.cases.ready} 条，待补充 ${r.cases.draft} 条`, `- 已采集元素的页面：${Object.values(r.pageElements).filter((n) => n != null).length} / ${r.pages.length}`]
+      if (r.note) lines.push('', `> ${r.note}`)
+      return lines.join('\n')
+    },
+  },
+  {
+    name: 'wxmp_run_behavior',
+    title: '执行行为测试方案',
+    description: '按审核通过的《行为测试实施方案》执行行为测试。必须先由用户审核方案，再带 approved: true 调用；步骤写法与 wxmp_run_steps 相同，执行前全量校验。待补充的用例（没有操作也没有预期）会被跳过。结果计入会话记录与最终报告。',
+    annotations: RW(),
+    input: {
+      file: STR.describe('方案文档路径（wxmp_plan_behavior 返回的 file）'),
+      approved: z.boolean().describe('用户已审核通过方案。必须为 true 才会执行'),
+      only: z.union([STR, z.array(STR)]).optional().describe('只执行标题包含这些关键字的用例'),
+      rerun: z.number().int().min(1).max(MAX_RERUN).optional().describe('每个用例的重复执行次数，覆盖用例里的 rerun；默认 1'),
+      timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('每个用例的总超时（毫秒，含重跑），默认 300000'),
+      format: FORMAT
+    },
+    output: { ...ScenarioOut, skipped: z.array(STR).optional(), plan: STR.optional() },
+    handler: async (a, extra) => {
+      if (a.approved !== true) throw new Error('未获确认：行为测试方案需要用户审核通过后才能执行。请把方案内容给用户确认，确认后带 approved: true 重新调用')
+      ensure()
+      const plan = behavior.parsePlan(a.file)
+      const runnable = plan.cases.filter((c) => !behavior.isDraft(c))
+      const skipped = plan.cases.filter(behavior.isDraft).map((c) => c.title)
+      if (!runnable.length) throw new Error('方案里没有可执行的用例：所有用例都缺少操作（when）和预期（then）。请在方案文档的 JSON 里补充后再执行')
+      // 方案文档的结构与场景文件相同（given / cases）；draft 用例没有步骤，先剔除再编译
+      const scenario = compile({ ...plan, cases: runnable }, { rerun: a.rerun })
+      if (scenario.errors) throw new Error(stepErrMsg(scenario.errors))
+      const only = a.only ? [].concat(a.only) : null
+      const picked = only ? scenario.cases.filter((c) => only.some((k) => c.title.includes(k))) : scenario.cases
+      if (!picked.length) throw new Error(`only 没有匹配到用例（共 ${scenario.cases.length} 个可执行）。可用的用例标题：${scenario.cases.map((c) => `「${c.title}」`).join('')}`)
+      const cases = []
+      for (const c of picked) {
+        const r = await runCase({ title: c.title, steps: c.steps, input: c.steps, stopOnFail: true, timeoutMs: a.timeoutMs ?? 300000, rerun: c.rerun, isolation: true }, extra)
+        cases.push({ title: c.title, ok: r.ok, ...r.summary, passRate: r.passRate, reruns: r.reruns, failedRuns: r.failedRuns, firstFail: firstFail(r.steps), setData: r.setData })
+      }
+      return { ok: cases.every((c) => c.ok), scenario: plan.name || '行为测试', file: a.file, cases, skipped: skipped.length ? skipped : undefined, summary: { cases: cases.length, passed: cases.filter((c) => c.ok).length, failed: cases.filter((c) => !c.ok).length, rerunCases: cases.filter((c) => (c.reruns || 1) > 1).length }, coverage: coverage(ctxOf()) }
+    },
+    markdown: (r) => mdScenario(r) + (r.skipped && r.skipped.length ? `\n\n**已跳过 ${r.skipped.length} 条待补充的用例**（没有操作和预期，不执行）` : ''),
+    shrink: (r) => ({ ...shrinkScenario(r), skipped: r.skipped && r.skipped.slice(0, 20) }),
+  },
+  {
+    name: 'wxmp_compare_design',
+    title: '设计图还原度比对',
+    description: '设计图还原度测试：把设计稿与当前页面比对。design 传 Pencil 设计稿（.pen）时，按图层名（#id / .class）或文本把设计图层对应到页面元素，逐层比对位置、尺寸、文本、字体颜色与字号，给出还原度评分；design 传图片（PNG 路径或 URL）时，与当前截图做像素差异（仅供参考）。需要开发者工具以远程调试端口（默认 9222）启动。design 为必填，来源由用户提供。',
+    annotations: RO,
+    input: {
+      // design 在 schema 里不设为必填：这样缺失时返回下面这句可操作的提示（来源要向用户要），而不是参数校验错误
+      design: STR.optional().describe('设计稿来源（必填）：.pen 文件绝对路径、PNG 图片路径或可直接下载的图片地址'),
+      frame: STR.optional().describe('设计稿里作为画布的根图层 id 或名称（.pen 有多个画板时使用）；默认取第一个带尺寸的图层'),
+      page: STR.optional().describe('设计稿对应的页面路径（如 pages/index/index）：传入时先打开该页面再比对；不传则比对当前页面'),
+      offsetY: z.union([z.number(), z.literal('auto')]).optional().describe('页面内容相对设计稿的纵向偏移（像素）：默认 auto（自定义导航栏为 0，否则为状态栏高度 + 导航栏 44）；内容区整体下移不同时传实际值'),
+      offsetX: N.optional().describe('页面内容相对设计稿的横向偏移（像素），默认 0'),
+      tolerance: N.optional().describe('位置与尺寸允许的偏差（像素），默认 2'),
+      format: FORMAT
+    },
+    output: {
+      ok: B, design: z.unknown(), page: STR, scale: N, offsetY: N, summary: z.object({ compared: N, passed: N, failed: N, unmatched: N, textRate: N.nullable(), styleRate: N.nullable(), score: N }).nullable(), globalOffset: z.unknown().nullable(), rows: z.array(z.unknown()), unmatched: z.array(STR), image: z.unknown().optional(), note: STR.optional(), ...TAIL
+    },
+    handler: async (a) => {
+      if (!a.design) throw new Error(design.NO_DESIGN)
+      ensure()
+      try {
+        if (a.page) {
+            // 设计稿对应哪个页面由调用方指定：先打开该页面再比对
+            await S.auto.navigate(S.tabs.includes(norm(a.page)) ? 'switchTab' : 'reLaunch', '/' + norm(a.page))
+            await sleep(800)
+          }
+          const des = await design.loadDesign(a.design)
+        const top = await S.auto.top()
+        if (!top) throw new Error('当前没有打开的页面，无法比对设计图')
+        const pagePath = norm(top.path)
+        const shotFile = path.join(ARTIFACTS_DIR, 'shots', 'design-' + stamp() + '.png')
+        await S.auto.screenshot(shotFile)
+        const shotBuf = fs.readFileSync(shotFile)
+        const base = { design: { source: des.source, kind: des.kind, frame: des.frame || null }, page: pagePath }
+        if (des.kind === 'image') {
+          const offsetY = a.offsetY == null || a.offsetY === 'auto' ? navOffsetY(S.mpRoot, pagePath) : a.offsetY
+          // 截图是按设备像素比放大的：偏移量要乘上「截图像素 / 页面 CSS 像素」；量不到页面宽度时按模拟器常见的 375 估算
+          const cssW = await design.measure({ port: S.debugPort || DEFAULT_DEBUG_PORT, ideProject: S.ideProject, pagePath, selectors: [] }).then((rt) => rt.innerWidth, () => 375)
+          const density = shotBuf.readUInt32BE(16) / cssW
+          // 设计图可能从屏幕顶部画起（含状态栏），也可能只画内容区：两种对齐方式都算，取差异小的，并说明用的是哪种
+          const top = design.imageDiff(des.image, shotBuf, 0)
+          const content = design.imageDiff(des.image, shotBuf, Math.round(offsetY * density))
+          const diff = !content.error && content.diffRatio < top.diffRatio ? { ...content, alignment: 'content' } : { ...top, alignment: 'top' }
+          const diffFile = path.join(ARTIFACTS_DIR, 'diffs', 'design-diff-' + stamp() + '.png')
+          if (diff.diffBuffer) { fs.mkdirSync(path.dirname(diffFile), { recursive: true }); fs.writeFileSync(diffFile, diff.diffBuffer) }
+          return { ...base, ok: !diff.error, scale: shotBuf.readUInt32BE(16) / PNG_WIDTH(des.image), offsetY, summary: null, globalOffset: null, rows: [], unmatched: [], image: { diffRatio: diff.diffRatio, changedPixels: diff.changedPixels, compared: diff.compared, boundingBox: diff.boundingBox, alignment: diff.alignment, skippedTop: diff.diffRatio === top.diffRatio ? 0 : Math.round(offsetY * density), screenshot: shotFile, diffFile: diff.diffBuffer ? diffFile : undefined, referenceOnly: true }, note: '图片比对只作参考：像素差异受状态栏与导航栏、字体渲染和动态内容影响，不能作为还原度的结论。' }
+        }
+        const selectorOf = (l) => (l.name && /^[.#][\w-]+$/.test(l.name) ? l.name : null)
+        const rt = await design.measure({ port: S.debugPort || DEFAULT_DEBUG_PORT, ideProject: S.ideProject, pagePath, selectors: [...new Set(des.layers.map(selectorOf).filter(Boolean))] })
+        const offsetY = a.offsetY == null || a.offsetY === 'auto' ? navOffsetY(S.mpRoot, pagePath) : a.offsetY
+        const offsetX = a.offsetX || 0
+        const res = design.compareLayers(des, rt, { offsetX, offsetY, tolerance: a.tolerance ?? 2 })
+        const passed = res.rows.filter((r) => r.ok).length
+        const textOk = res.rows.filter((r) => r.text).every((r) => r.text.ok)
+        const score = Math.round(60 * (res.summary.compared ? passed / res.summary.compared : 0) + 25 * ((res.summary.textRate == null ? 100 : res.summary.textRate) / 100) + 15 * ((res.summary.styleRate == null ? 100 : res.summary.styleRate) / 100))
+        const out = { ...base, ok: passed === res.rows.length && textOk, scale: res.scale, offsetY, summary: { ...res.summary, failed: res.rows.length - passed, score }, globalOffset: res.globalOffset, rows: res.rows, unmatched: res.unmatched, note: res.rows.length ? undefined : '设计图层没有对应到当前页面的任何元素：请确认小程序停在设计稿对应的页面，并且元素的 id / class（或文本）与设计图层名一致（用 wxmp_inspect_page 查看）。' }
+        return out
+      } finally { await absorbLogs().catch(() => null); await recovered().catch(() => null) }
+    },
+    markdown: mdDesign,
+    shrink: shrinkDesign,
   },
   {
     name: 'wxmp_smoke_pages',
@@ -588,7 +910,7 @@ const TOOLS = [
   {
     name: 'wxmp_generate_report',
     title: '生成测试报告',
-    description: '把本次会话的全部用例、异常（含源码位置）、访问覆盖率、JS 精确覆盖率（attach 时 coverage: true 才有）、mock 记录生成单文件 HTML + JUnit 报告。可重复调用：每次生成新文件，默认不清空记录（可继续执行后再次生成）；clearRecords: true 在生成后清空。',
+    description: '把本次会话的全部用例、异常（含源码位置）、访问覆盖率、JS 精确覆盖率（attach 时 coverage: true 才有）、setData 性能、重跑稳定性（rerun > 1 的用例）、mock 记录生成单文件 HTML + JUnit 报告。可重复调用：每次生成新文件，默认不清空记录（可继续执行后再次生成）；clearRecords: true 在生成后清空。',
     annotations: RW({ destructiveHint: true }),
     input: {
       title: STR.optional().describe('报告标题，默认「小程序自动化测试报告 · <项目名>」'),
@@ -606,7 +928,8 @@ const TOOLS = [
       const cov = coverage(ctxOf())
       const summary = {
         steps: steps.length, passed: steps.filter((s) => s.status === 'PASS').length, failed: steps.filter((s) => s.status !== 'PASS').length,
-        exceptions: state.exceptions.filter((e) => !e.expected).length, expectedExceptions: state.exceptions.filter((e) => e.expected).length, ms: steps.reduce((n, s) => n + (s.ms || 0), 0), coverage: cov
+        exceptions: state.exceptions.filter((e) => !e.expected).length, expectedExceptions: state.exceptions.filter((e) => e.expected).length, ms: steps.reduce((n, s) => n + (s.ms || 0), 0), coverage: cov,
+        ...stabilityOf(cases)
       }
       if (S.jsCoverage) {
         // 取数会清零 V8 计数：这里取一次，与之前取过的按 max 合并（多次生成报告 = 累计并集）
@@ -634,28 +957,31 @@ const TOOLS = [
   {
     name: 'wxmp_reset_session',
     title: '恢复测试环境',
-    description: '把小程序恢复到干净状态，便于执行下一个用例：还原本工具做过的全部 mock、回到首页（home=false 保留当前页面）。默认不清空用例与异常记录（报告不受影响）；clearRecords: true 才清空记录与 mock 调用记录。',
+    description: '把小程序恢复到干净状态，便于执行下一个用例：还原本工具做过的全部 mock 和网络模拟（离线 / 节流 / 屏蔽）、回到首页（home=false 保留当前页面）。clearStorage: true 同时清空本地缓存。默认不清空用例与异常记录（报告不受影响）；clearRecords: true 才清空记录与 mock 调用记录。',
     annotations: RW({ idempotentHint: true }),
     input: {
       home: B.optional().describe('回到首页，默认 true'),
+      clearStorage: B.optional().describe('清空本地缓存（wx.clearStorageSync），默认 false'),
       clearRecords: B.optional().describe('同时清空用例、异常、日志与 mock 调用记录，默认 false'),
       format: FORMAT
     },
-    output: { ok: B, restored: z.array(STR), page: STR.nullable(), recordsCleared: B, ...TAIL },
+    output: { ok: B, restored: z.array(STR), networkRestored: B, storageCleared: B, page: STR.nullable(), recordsCleared: B, ...TAIL },
     handler: async (a) => {
       ensure()
       try {
         await absorbLogs()
         const restored = [...S.auto.mocks.keys()]
+        const networkRestored = S.net ? await S.net.restore() : false
         await S.auto.restoreAll()
         let page = null
         if (a.home !== false) { page = norm((await S.auto.navigate('reLaunch', '/' + S.entry)).path); state.cov.lastPageId = null }
         await absorbLogs() // 回首页过程中产生的异常照常记录
+        if (a.clearStorage) await S.auto.send('App.callWxMethod', { method: 'clearStorageSync', args: [] })
         if (a.clearRecords) { clearRecords(); await S.auto.clearMockCalls().catch(() => null) }
-        return { ok: true, restored, page, recordsCleared: !!a.clearRecords }
+        return { ok: true, restored, networkRestored, storageCleared: !!a.clearStorage, page, recordsCleared: !!a.clearRecords }
       } finally { await recovered().catch(() => null) }
     },
-    markdown: (r) => [`**已恢复**${r.page ? `，当前页面 ${r.page}` : '（保留当前页面）'}`, `- 还原 mock：${r.restored.length ? r.restored.join('、') : '无'}`, `- 用例与异常记录：${r.recordsCleared ? '已清空' : '保留（默认）'}`].join('\n'),
+    markdown: (r) => [`**已恢复**${r.page ? `，当前页面 ${r.page}` : '（保留当前页面）'}`, `- 还原 mock：${r.restored.length ? r.restored.join('、') : '无'}`, `- 网络模拟：${r.networkRestored ? '已还原为正常网络' : '无'}`, `- 本地缓存：${r.storageCleared ? '已清空' : '保留'}`, `- 用例与异常记录：${r.recordsCleared ? '已清空' : '保留（默认）'}`].join('\n'),
   },
   {
     name: 'wxmp_capture_screenshot',

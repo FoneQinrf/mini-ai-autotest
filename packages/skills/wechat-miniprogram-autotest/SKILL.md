@@ -45,6 +45,8 @@ wxmp_close_project                                       # 结束
 |---|---|
 | 导航 | `navigate {method?, url}`、`back`、`wait {ms}`、`waitFor {selector, timeout?, gone?}` |
 | 交互 | `tap {selector}`、`input {selector, value}`、`switch {selector}`、`trigger {selector, type?, detail?}`、`slide {selector, value}` |
+| 手势与滚动 | `longpress {selector, duration?}`、`swipe {selector, direction?, distance?, duration?}`、`scroll {selector?, x?, y?}` |
+| 网络与组件 | `network {mode, latencyMs?, downloadKbps?, uploadKbps?, block?}`（需调试端口）、`callVm {selector, method, args?}`（仅 uni-app） |
 | 断言 | `assertText {selector, contains\|equals\|matches\|missing\|notEmpty}`、`assertExists`、`assertMissing`、`assertPage {path}`、`assertStorage {key, equals?}`、`assertMockCalled {method, contains?, times?}` |
 | 接口 | `mock {method, result\|reject\|function, delay?}`、`restore {method}`、`restoreAll` |
 | 其它 | `callFunction {fn, args?}`、`callWx {method, args?}`、`setStorage {key, value}`、`screenshot {name?}` |
@@ -58,7 +60,12 @@ wxmp_close_project                                       # 结束
 - 导航和 tap 之后工具会自动等页面就绪，不用手动 sleep。
 - 单批最多 200 步、默认总超时 5 分钟；更长的用例拆成多批。
 - 任何步骤出现未预期的页面异常都会判 FAIL；预期内的异常在该步加 `expectException: true`。
-- uni-app 下可用 `callFunction {fn:"getCurrentPages().pop().$vm.方法名(...)"}` 直接调页面方法。
+- `tap`、`input`、`switch`、`trigger`、`slide`、`waitFor`、`assertText` 可带 `text` 和 `index` 定位，例如 `tap {selector:".btn", text:"提交"}`。
+- uni-app 下可用 `callFunction {fn:"getCurrentPages().pop().$vm.方法名(...)"}` 直接调页面方法；组件方法用 `callVm {selector, method, args}`。
+- 怀疑用例不稳定时给 `wxmp_run_steps` 传 `rerun:3`，看返回的 `passRate` 和 `failedRuns`。
+- 多条相关用例写成场景文件，用 `wxmp_run_scenario {file}` 一次执行，格式见 [reference/tools.md](reference/tools.md)。
+- 行为测试：`wxmp_plan_behavior` 扫描工程里的单元测试并生成实施方案 → 把用例清单和待补充项给用户审核 → 用户确认后 `wxmp_run_behavior {file, approved:true}` 执行。没有 `approved:true` 不会执行。
+- 设计图还原度：用户给了设计稿来源（`.pen` / PNG / 图片地址）后，让小程序停在对应页面，调用 `wxmp_compare_design {design}`。没有设计稿时先向用户要，不要自行猜测。
 
 完整参数见 [reference/tools.md](reference/tools.md)。
 
@@ -127,5 +134,9 @@ wxmp_close_project                                       # 结束
 
 - 仅支持开发者工具模拟器。
 - 元素访问覆盖率只统计有 id/class 的可交互元素。
-- 组件级操作、稳定性重跑、登录态预置、故障注入、视觉对比暂未提供。
+- 手势步骤派发的是合成的 touch 事件，不经过系统手势识别。
+- `callVm` 只在 uni-app 下可用，Taro 取不到组件实例。
+- scroll-view 内部滚动与 `network` 步骤依赖开发者工具以 `--remote-debugging-port` 启动，其它步骤不依赖。
+- `setData` 统计从页面挂载后开始，首页初次渲染的调用统计不到（报告标 `partial:true`）。
+- 登录态预置、故障注入、视觉对比暂未提供。
 - 客户端取消请求后，按 MCP 协议服务不回包。

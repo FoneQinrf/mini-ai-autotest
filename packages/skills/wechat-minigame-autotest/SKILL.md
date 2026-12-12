@@ -55,7 +55,21 @@ wxgame_node_hittest {x:195,y:400}   # 命中预判：点击是否被浮层拦截
 - **比截图找图稳**：按名字/类型找节点，不怕换皮肤、改分辨率。
 - **点前知道点不点得动**：`responsible=false` 说明被遮挡/无监听，`node_tap` 默认拒绝并给出拦截者。
 - 节点树不可用（自研/旧引擎）时回退图像/状态通道——`available:false` 是正常降级，不是错误。
+- 支持 Cocos / Laya / Egret / Pixi。Pixi 游戏的 `source` 为 `injected-pixi`；找不到应用实例时用 `wxgame_node_tree {pixiExpr:"GameGlobal.app"}` 指定。
 - `wxgame_run` 里同样可用：`{type:"nodeFind", path:"...", as:"btn"}` → `{type:"tap", use:"btn"}`。
+
+## 行为测试与设计图还原度
+
+```
+wxgame_plan_behavior {projectRoot:"/path/to/game"}   # 扫描单元测试 + 读取运行状态，生成实施方案（Markdown，末尾是用例 JSON）
+# …把用例清单和待补充项给用户审核；用户补充 steps…
+wxgame_run_behavior {file:"…/plans/behavior-plan-<时间>.md", approved:true, only:["用例标题"]}
+wxgame_compare_design {design:"/path/to/design.pen"}  # 设计图层按名字对应到节点，比对位置与尺寸
+```
+
+- 方案未经用户确认不会执行：`approved` 不是 true 时 `wxgame_run_behavior` 直接报错。
+- 用例的 `steps` 与 `wxgame_run` 相同；`steps` 为空的用例（单元测试转换而来）执行时跳过，结果里状态为 `draft`。
+- `wxgame_compare_design` 的 `design` 也可以是 PNG 或图片地址：这时只做与当前截图的像素差异，仅供参考。没有设计稿时先向用户要来源。
 
 ## 人工录制 → AI 回放
 
@@ -96,9 +110,11 @@ wxgame_ci {seconds:30, title:"每日回归"}     # 一条命令：探索/游玩 
 需要分步控制或要保存动作序列时：
 
 ```
-wxgame_explore {seconds:30}        # 或 wxgame_autoplay {seconds:45}；已含 trace / coverage / 性能采样
-wxgame_analyze                     # 规则化归因、聚类、覆盖盲区
-wxgame_report {title:"..."}        # artifacts/reports/report-<时间>.html + .xml
+wxgame_explore {seconds:30, seed:42}  # 或 wxgame_autoplay {seconds:45}；seed 固定随机序列
+wxgame_state_graph {action:"analyze"} # 状态图：死状态、少走的状态、环；cases 生成可回放用例
+wxgame_analyze                       # 规则化归因、聚类、覆盖盲区
+wxgame_state_graph {action:"analyze"}           # 状态图：死状态、少走的状态、环；cases 生成可回放用例
+wxgame_report {title:"..."}          # artifacts/reports/report-<时间>.html + .xml
 wxgame_replay {file:"traces/explore-<时间>.json"}   # 精确复现
 ```
 
@@ -174,5 +190,8 @@ wxgame_replay {file:"traces/explore-<时间>.json"}   # 精确复现
 
 - 仅支持微信开发者工具模拟器；依赖调试端口 `9222`。
 - 找图是像素级 NCC 匹配，动态 / 半透明元素请截稳定区域，跨分辨率用 `scales`。
-- 覆盖率与源码定位依赖编译时生成的内联 sourceMap。
+- 覆盖率与源码定位依赖编译时生成的内联 sourceMap。`wxgame_coverage` 的 `stop` 返回行 / 函数 / 分支三种覆盖率，`partialBranches` 是只走了部分分支结果的位置；游戏代码没有可分辨的分支区间时分支总数为 0。
+- 同一个开发者工具里打开了多个游戏工程时，`wxgame_attach` 必须传 `projectRoot`，否则可能附着到别的工程。
+- `wxgame_explore` 的 `seed` 只在游戏状态固定时保证动作序列一致；游戏内容随时间变化时用 `wxgame_replay` 回放已落盘的动作序列来复现。
+- 重启游戏（存档矩阵等）走「关闭工程再重新打开工程」，每次约 30 到 45 秒。
 - `Fetch` / `Emulation` / `Screencast` 等 CDP 域能否生效取决于开发者工具内核，首次使用对应能力时先小规模验证。

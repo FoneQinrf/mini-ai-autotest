@@ -87,7 +87,8 @@ GameGlobal.databus.frame > 100                     // 帧循环在推进
 - `traces/`：`autoplay-<时间>.jsonl`（attach / game_over / restart / status / anomaly / summary 事件流）、
   `explore-<时间>.json`（探索动作序列 + 状态 + 异常，可直接 `wxgame_replay`）、
   `ci-<时间>.json`（CI 聚类、归因与告警明细）、`<label>-<时间>.json`（各次运行的完整结果，即 `detailFile`）、
-  `network-rec-<时间>.json`（网络录制）、`storage-backup-<时间>.json`（存储备份）
+  `network-rec-<时间>.json`（网络录制）、`storage-backup-<时间>.json`（存储备份）、
+  `state-graph.json`（探索状态图：节点、转移、历次运行的 seed）
 - `coverage/`：`coverage-<时间>.json`（原始覆盖率数据）
 - `reports/`：`report-<时间>.html` / `report-<时间>.xml`（单文件测试报告与 JUnit）
 - `screencast/<时间>/`：`key-*.jpg` 关键帧 + `index.json`
@@ -121,6 +122,11 @@ GameGlobal.databus.frame > 100                     // 帧循环在推进
   `wxgame_lifecycle {action:"restart"}` 会先等目标重建（约 12s），仍失败时返回 `restartUnsupported:true` 与恢复提示，
   需在开发者工具里重新“编译”后再 `wxgame_attach`。这两项放在流程最后执行。
 - 触控偏移优先由画布矩形推导（不点击）；拿不到矩形时才用探针点击校准，仍异常可重新 `wxgame_attach`。
+- 重启游戏：当前开发者工具版本下 `Page.reload` 不可用，需要重启的能力（存档矩阵、带重启的流程）改为用开发者工具 CLI 关闭工程再重新打开，
+  每次约 30 到 45 秒，期间不要操作开发者工具。同一工程不要重复用 CLI 打开，否则会多开窗口。
+- 多个游戏工程窗口：`wxgame_attach` 默认附着它找到的第一个游戏渲染页，可能不是要测的工程。同时打开多个工程时一律传 `projectRoot`。
+- 分支覆盖率依赖 V8 的代码区间；游戏代码没有可分辨的分支区间时分支总数为 0，`branchPct` 为 0。
+- 同一会话里先采集 JS 覆盖率再做 CPU Profile，之后读页面全局可能取到另一个执行上下文（取不到游戏全局对象）。遇到时重新 `wxgame_attach`，或把两者分开在两次附着里做。
 - 视觉模型是可选项：未配置时只做启发式检查，需要 agent 看内联截图后回传结论。
 - 「自动判异常」是规则引擎 + 覆盖率 / 堆栈 / 性能关联；更深入的语义归因由聚类结果 + 源码片段辅助完成，
   也可由上层 AI 生成文本后通过 `wxgame_report {analysis}` 写回报告。

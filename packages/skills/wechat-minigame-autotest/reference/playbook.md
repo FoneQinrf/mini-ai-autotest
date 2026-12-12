@@ -137,6 +137,43 @@ wxgame_network {action:"restore"}
 弱网测试不可重复、或要在离线环境测时用。`strict:true` 时未录制的请求直接失败，用来发现隐藏依赖。
 回放优先于失败注入。
 
+## 可复现探索与状态图
+
+```
+wxgame_explore {seconds:30, seed:42}                 # 固定随机种子
+wxgame_state_graph {action:"analyze"}                 # 死状态、少走的状态、环、高频转移
+wxgame_state_graph {action:"cases", maxCases:5}       # 生成到达少见状态的可回放用例
+wxgame_explore {seconds:30, seed:7, resume:true}      # 在已累积的状态图上续跑
+```
+
+- 状态图落盘在 `traces/state-graph.json`，每次探索都会合并进去；`resume:true` 时先加载已保存的图，优先去访问次数少的状态。
+- 分辨率与上次保存时不一致，状态签名全部对不上，工具放弃续跑并返回 `graph_layout_mismatch`。
+- 同一个 `seed` 只在游戏状态固定时保证动作序列一致。游戏里有随时间变化的内容（计时、动画、随机刷怪）时，即使 `seed` 相同，两次运行去到的状态也可能不同。需要严格复现时先用 `wxgame_inject {action:"clock"}` 等手段固定时间，或直接用 `wxgame_replay` 回放已落盘的动作序列。
+- `cases` 生成的用例里 `actions` 可直接交给 `wxgame_replay`，用来稳定回到某个少见状态复现问题。
+
+## 分支级覆盖率
+
+```
+wxgame_coverage {action:"start"}
+wxgame_explore {seconds:30}
+wxgame_coverage {action:"stop"}                       # totals.branchPct、files[].branchPct、partialBranches
+```
+
+- 行、函数、分支三种覆盖率都由 V8 的区间计数得出；分支按每个函数内嵌套的代码区间统计。
+- `partialBranches` 列出只走了部分分支结果的位置（文件、行、列），是补测点的直接线索。
+- 游戏代码里没有可分辨的分支区间时，分支总数为 0，`branchPct` 也是 0，这是口径的固有特性，不是采集失败。
+
+## 存档矩阵
+
+```
+wxgame_inject {action:"storage", storageMode:"matrix",
+  saves:[{name:"v1", data:{save:{level:1}}}, {name:"v2", data:{save:{level:9}}}, {name:"empty", clear:true}, {name:"broken", corrupt:true}],
+  each:[{type:"eval", expr:"GameGlobal.databus.save.level >= 1", as:"ok"}, {type:"assert", expr:"ok"}]}
+```
+
+逐份存档启动游戏，检查旧版本存档、空存档、损坏存档能否正常加载。过程中会改写被测工程在模拟器里的本地存储，结束后恢复到开始前的备份。
+只对测试工程使用；同一开发者工具里还开着别的游戏工程时，先 `wxgame_attach {projectRoot:"<被测工程>"}` 确认附着对象。
+
 ## 存档兼容与损坏容错
 
 见 [tools.md](tools.md) 的 `wxgame_inject` 一节：`backup` → `set` 旧版结构 → 重启 → `corrupt` → `restore`。

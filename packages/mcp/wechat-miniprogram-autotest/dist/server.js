@@ -47328,7 +47328,7 @@ var require_automator = __commonJS({
   })
   return 'hooked'
 }`;
-    var Automator = class {
+    var Automator = class _Automator {
       constructor() {
         this.ws = null;
         this.seq = 0;
@@ -47579,19 +47579,83 @@ var require_automator = __commonJS({
         const el = await this.send("Page.getElement", { pageId: p.pageId, selector });
         return { pageId: p.pageId, path: norm(p.path), ...el };
       }
-      async textOf(selector) {
-        const el = await this.element(selector);
+      async textOf(selector, opts) {
+        const el = await this.locate(selector, opts);
         const r = await this.send("Element.getDOMProperties", { pageId: el.pageId, elementId: el.elementId, names: ["innerText"] });
         return r.properties[0] === void 0 || r.properties[0] === null ? "" : String(r.properties[0]);
       }
-      async exists(selector) {
+      async exists(selector, opts) {
         try {
-          await this.textOf(selector);
+          await this.locate(selector, opts);
           return true;
         } catch (e) {
           if (isFatal(e)) throw e;
           return false;
         }
+      }
+      // 带文本 / 序号的定位结果描述（target 字段用）
+      locateLabel(selector, { text, index } = {}) {
+        return selector + (text !== void 0 ? `[text~="${text}"]` : "") + (index !== void 0 ? `[${index}]` : "");
+      }
+      // 按 selector 取元素；selector 命中多个时用 text（文本包含）过滤，再用 index（从 0 起）取第 N 个
+      async locate(selector, { text, index } = {}) {
+        const p = await this.top();
+        if (text === void 0 && index === void 0) return { pageId: p.pageId, path: norm(p.path), ...await this.send("Page.getElement", { pageId: p.pageId, selector }) };
+        let list = (await this.send("Page.getElements", { pageId: p.pageId, selector })).elements || [];
+        if (text !== void 0) {
+          const hits = [];
+          for (const e of list) {
+            const t = await this.send("Element.getDOMProperties", { pageId: p.pageId, elementId: e.elementId, names: ["innerText"] }).catch(() => ({ properties: [] }));
+            if (String(t.properties[0] === void 0 || t.properties[0] === null ? "" : t.properties[0]).includes(String(text))) hits.push(e);
+          }
+          list = hits;
+        }
+        const pick = index === void 0 ? list[0] : list[index];
+        if (!pick) throw new Error(`no such element: ${this.locateLabel(selector, { text, index })}\uFF08\u5339\u914D\u5230 ${list.length} \u4E2A\uFF09`);
+        return { pageId: p.pageId, path: norm(p.path), ...pick };
+      }
+      // 触点：pageX/pageY/clientX/clientY 全带上，兼容两种取值口径
+      static point(x, y) {
+        return { identifier: 0, pageX: x, pageY: y, clientX: x, clientY: y };
+      }
+      // 派发一次触摸事件；touchend 时 touches 为空，坐标只在 changedTouches 里（与真实事件一致）
+      touch(el, type, points) {
+        const touches = type === "touchend" ? [] : points;
+        return this.send("Element." + type, { pageId: el.pageId, elementId: el.elementId, touches, changedTouches: points });
+      }
+      async offsetOf(el) {
+        const o = await this.send("Element.getOffset", { pageId: el.pageId, elementId: el.elementId });
+        const left = o.left == null ? o.x || 0 : o.left;
+        const top = o.top == null ? o.y || 0 : o.top;
+        return { left, top, width: o.width != null ? o.width : o.right != null ? o.right - left : null, height: o.height != null ? o.height : o.bottom != null ? o.bottom - top : null };
+      }
+      // 长按：优先用协议的 Element.longpress，未实现时退化为 touchstart → 等待 → touchend（实测开发者工具 2.02 未实现）
+      async longpress(el, duration = 700) {
+        const q = { pageId: el.pageId, elementId: el.elementId };
+        const native = await this.send("Element.longpress", q, 3e3).then(() => true, () => false);
+        if (native) return { via: "longpress", duration };
+        const off = await this.offsetOf(el);
+        const pt = _Automator.point(off.left + 10, off.top + 10);
+        await this.touch(el, "touchstart", [pt]);
+        await this.pause(duration);
+        await this.touch(el, "touchend", [pt]);
+        return { via: "touch", duration };
+      }
+      // 滑动：从元素中心出发，按方向移动 distance（CSS px），touchmove 分多次派发
+      async swipe(el, { direction = "up", distance = 80, duration = 300 } = {}) {
+        const off = await this.offsetOf(el);
+        const x0 = off.left + (off.width ? off.width / 2 : 10);
+        const y0 = off.top + (off.height ? off.height / 2 : 10);
+        const d = { up: [0, -distance], down: [0, distance], left: [-distance, 0], right: [distance, 0] }[direction];
+        if (!d) throw new StepFail(`direction \u53EA\u80FD\u662F up / down / left / right\uFF0C\u5B9E\u9645 "${direction}"`);
+        const steps = Math.max(2, Math.min(12, Math.round(duration / 30)));
+        await this.touch(el, "touchstart", [_Automator.point(x0, y0)]);
+        for (let i = 1; i <= steps; i++) {
+          await this.touch(el, "touchmove", [_Automator.point(x0 + d[0] * i / steps, y0 + d[1] * i / steps)]);
+          await this.pause(duration / steps);
+        }
+        await this.touch(el, "touchend", [_Automator.point(x0 + d[0], y0 + d[1])]);
+        return { direction, distance, duration, from: [Math.round(x0), Math.round(y0)], to: [Math.round(x0 + d[0]), Math.round(y0 + d[1])] };
       }
       async read(selector) {
         const el = await this.element(selector);
@@ -47602,8 +47666,10 @@ var require_automator = __commonJS({
       }
       // 点击；若触发了跳转，自动等新页面就绪
       async tap(selector, settleMs = 400) {
+        return this.tapElement(await this.element(selector), settleMs);
+      }
+      async tapElement(el, settleMs = 400) {
         const before = await this.top();
-        const el = await this.element(selector);
         await this.send("Element.tap", { pageId: el.pageId, elementId: el.elementId });
         const t0 = Date.now();
         let moved = false;
@@ -47654,6 +47720,43 @@ var require_automator = __commonJS({
       async callFunction(fn, args) {
         const r = await this.send("App.callFunction", { functionDeclaration: fn, args: args || [] });
         return r.result;
+      }
+      // ---------- setData 统计 ----------
+      // 基础库把 setData 定义成页面原型上的不可配置访问器（不能直接替换），框架的调用走 this.setData 的属性查找。
+      // 做法：在「拥有 setData 的那层原型」和它的子原型之间插入一层，放一个同名包装函数——
+      // 当前页面和之后新建的同类型页面都会被统计到（含页面挂载时的首次渲染）。两个框架一致。
+      // 状态存 getApp().__wxmpSetData：drainHooks() 会整体替换 app.__wxmp，不能放那里。
+      // 幂等：已处理过的子原型带标记；页面类型（构造函数）新出现时再调一次才会补上
+      async installSetDataHook() {
+        return this.callFunction(`function () {
+      var app = getApp()
+      if (!app.__wxmpSetData) app.__wxmpSetData = { n: 0, bytes: 0, max: 0, maxSeq: 0, pages: {}, installed: Date.now() }
+      var pages = getCurrentPages(), done = 0
+      for (var i = 0; i < pages.length; i++) {
+        var p = pages[i], owner = p, child = p
+        while (owner && !Object.prototype.hasOwnProperty.call(owner, 'setData')) owner = Object.getPrototypeOf(owner)
+        while (child && Object.getPrototypeOf(child) !== owner) child = Object.getPrototypeOf(child)
+        if (!owner || !child || child.__wxmpBelow) continue
+        var orig = owner.setData
+        var middle = Object.create(owner, { setData: { value: function (d, cb) {
+          var st = getApp().__wxmpSetData
+          st.n++
+          try { var len = JSON.stringify(d).length; st.bytes += len; if (len > st.max) { st.max = len; st.maxSeq = st.n } } catch (e) {}
+          var r = this && this.route
+          if (r) st.pages[r] = (st.pages[r] || 0) + 1
+          return orig.call(this, d, cb)
+        }, writable: true, configurable: true } })
+        Object.setPrototypeOf(child, middle)
+        child.__wxmpBelow = true
+        done++
+      }
+      return done
+    }`);
+      }
+      // 累计计数快照；钩子没装上时返回 null。reset：清零「单次最大载荷」，之后读到的就是这一段内的最大值
+      async setDataStat(reset) {
+        const s = await this.callFunction("function (reset) { var a = getApp(); var s = a && a.__wxmpSetData; if (s && reset) { s.max = 0; s.maxSeq = s.n } return s ? { n: s.n, bytes: s.bytes, max: s.max, maxSeq: s.maxSeq, pages: s.pages } : null }", [!!reset]).catch(() => null);
+        return s && typeof s.n === "number" ? s : null;
       }
       // ---------- wx API mock ----------
       // 统一用函数形式，调用参数会被记录到 getApp().__wxmpMockCalls，供 assertMockCalled 断言
@@ -49623,15 +49726,179 @@ var require_sourcemap = __commonJS({
   }
 });
 
+// lib/cdp.js
+var require_cdp = __commonJS({
+  "lib/cdp.js"(exports2, module2) {
+    var http = require("http");
+    var EventEmitter = require("events");
+    var WebSocket = require_ws();
+    var safeDecode = (s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch (e) {
+        return s;
+      }
+    };
+    function getJson(url, timeoutMs = 5e3) {
+      return new Promise((res, rej) => {
+        const req = http.get(url, (r) => {
+          let s = "";
+          r.setEncoding("utf8");
+          r.on("data", (d) => s += d);
+          r.on("end", () => {
+            try {
+              res(JSON.parse(s));
+            } catch (e) {
+              rej(new Error("\u8C03\u8BD5\u7AEF\u53E3\u8FD4\u56DE\u5F02\u5E38\u6570\u636E"));
+            }
+          });
+        });
+        req.on("error", (e) => rej(new Error(e && e.code === "ECONNREFUSED" ? "\u8C03\u8BD5\u7AEF\u53E3\u672A\u5F00\u542F" : e.message)));
+        req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout")));
+      });
+    }
+    var debugVersion = async (port) => {
+      try {
+        return await getJson(`http://127.0.0.1:${port}/json/version`, 3e3);
+      } catch (e) {
+        return null;
+      }
+    };
+    var Cdp = class {
+      constructor() {
+        this.ws = null;
+        this.seq = 0;
+        this.pending = /* @__PURE__ */ new Map();
+        this.events = new EventEmitter();
+        this.closed = true;
+      }
+      // url：直接连某个目标的调试地址；port：连浏览器级端点
+      async connect({ url, port, timeoutMs = 1e4 } = {}) {
+        let wsUrl = url;
+        if (!wsUrl) {
+          if (!port) throw new Error("connect \u9700\u8981 url \u6216 port");
+          const v = await debugVersion(port).catch(() => null);
+          if (!v) throw new Error(`\u8FDE\u4E0D\u4E0A\u5F00\u53D1\u8005\u5DE5\u5177\u7684\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3 127.0.0.1:${port}`);
+          wsUrl = v.webSocketDebuggerUrl;
+        }
+        const ws = new WebSocket(wsUrl, { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 });
+        await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error("\u8FDE\u63A5\u8C03\u8BD5\u76EE\u6807\u8D85\u65F6")), timeoutMs);
+          ws.once("open", () => {
+            clearTimeout(t);
+            res();
+          });
+          ws.once("error", (e) => {
+            clearTimeout(t);
+            rej(new Error("\u8FDE\u63A5\u8C03\u8BD5\u76EE\u6807\u5931\u8D25: " + e.message));
+          });
+        });
+        this.ws = ws;
+        this.closed = false;
+        ws.on("message", (d) => this._on(d));
+        ws.on("close", () => {
+          this.closed = true;
+          for (const p of this.pending.values()) {
+            clearTimeout(p.t);
+            p.rej(new Error("\u8C03\u8BD5\u8FDE\u63A5\u5DF2\u65AD\u5F00"));
+          }
+          this.pending.clear();
+        });
+        ws.on("error", () => {
+        });
+        return this;
+      }
+      _on(d) {
+        let m;
+        try {
+          m = JSON.parse(d);
+        } catch (e) {
+          return;
+        }
+        if (m.id && this.pending.has(m.id)) {
+          const p = this.pending.get(m.id);
+          this.pending.delete(m.id);
+          clearTimeout(p.t);
+          if (m.error) p.rej(new Error(m.error.message));
+          else p.res(m.result);
+          return;
+        }
+        if (m.method) this.events.emit("event", m.method, m.params || {}, m.sessionId);
+      }
+      send(method, params = {}, sessionId, timeoutMs = 3e4) {
+        if (this.closed || !this.ws) return Promise.reject(new Error("\u8C03\u8BD5\u8FDE\u63A5\u5DF2\u65AD\u5F00"));
+        const id = ++this.seq;
+        return new Promise((res, rej) => {
+          const t = setTimeout(() => {
+            this.pending.delete(id);
+            rej(new Error(`${method} \u8D85\u65F6`));
+          }, timeoutMs);
+          this.pending.set(id, { res, rej, t });
+          const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
+          this.ws.send(JSON.stringify(msg), (e) => {
+            if (e) {
+              clearTimeout(t);
+              this.pending.delete(id);
+              rej(e);
+            }
+          });
+        });
+      }
+      // 订阅事件；返回取消订阅的函数
+      on(fn) {
+        this.events.on("event", fn);
+        return () => this.events.off("event", fn);
+      }
+      // 全部目标（浏览器级命令）
+      async targets() {
+        return (await this.send("Target.getTargets")).targetInfos;
+      }
+      // 附着到目标，返回 sessionId
+      async attach(targetId) {
+        return (await this.send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
+      }
+      async detach(sessionId) {
+        await this.send("Target.detachFromTarget", { sessionId }).catch(() => null);
+      }
+      // 在目标里求值（按值返回）
+      async evaluate(sessionId, expression) {
+        const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+        if (r.exceptionDetails) throw new Error("\u9875\u9762\u5185\u6C42\u503C\u5F02\u5E38: " + (r.exceptionDetails.exception && r.exceptionDetails.exception.description || "").slice(0, 200));
+        return r.result.value;
+      }
+      close() {
+        this.closed = true;
+        try {
+          this.ws && this.ws.close();
+        } catch (e) {
+        }
+        for (const p of this.pending.values()) {
+          clearTimeout(p.t);
+          p.rej(new Error("\u8C03\u8BD5\u8FDE\u63A5\u5DF2\u65AD\u5F00"));
+        }
+        this.pending.clear();
+      }
+    };
+    var LOGIC_URL = /appservice\/.*mainframe/;
+    var isLogicTarget = (t) => t.type === "webview" && LOGIC_URL.test(safeDecode(t.url));
+    var isRenderTarget = (t, pagePath) => t.type === "webview" && safeDecode(t.url).includes("__pageframe__/" + pagePath);
+    module2.exports = { Cdp, getJson, debugVersion, safeDecode, LOGIC_URL, isLogicTarget, isRenderTarget };
+  }
+});
+
 // lib/steps.js
 var require_steps = __commonJS({
   "lib/steps.js"(exports2, module2) {
     var path = require("path");
     var { ChannelStuck, StepFail, Cancelled, sleep, checkAbort, reasonOf, norm, trim } = require_automator();
+    var { isRenderTarget } = require_cdp();
     var NAV_METHODS = ["navigateTo", "redirectTo", "reLaunch", "switchTab", "navigateBack"];
     var INPUT_TAG = /^(input|textarea)$/;
     var COMMON = ["action", "expectException", "screenshot"];
-    var RANGES = { ms: [0, 3e4], timeout: [100, 6e4], settleMs: [0, 1e4], times: [0, 1e6], delay: [0, 12e4] };
+    var RANGES = { ms: [0, 3e4], timeout: [100, 6e4], settleMs: [0, 1e4], times: [0, 1e6], delay: [0, 12e4], duration: [100, 1e4], index: [0, 9999], distance: [1, 2e3], x: [0, 1e5], y: [0, 1e5], latencyMs: [0, 6e4], downloadKbps: [1, 1e6], uploadKbps: [1, 1e6] };
+    var DIRECTIONS = ["up", "down", "left", "right"];
+    var NET_MODES = ["online", "offline", "throttle", "block"];
+    var LOCATE = ["text", "index"];
     function assert2(cond, msg) {
       if (!cond) throw new StepFail(msg);
     }
@@ -49658,15 +49925,41 @@ var require_steps = __commonJS({
     };
     var SPEC = {
       navigate: { required: [], optional: ["method", "url"], types: { method: "string", url: "string" }, check: (s, at) => s.method === "navigateBack" || s.url !== void 0 ? [] : [`${at}: navigate \u9664 navigateBack \u5916\u5FC5\u987B\u63D0\u4F9B url`] },
-      tap: { required: ["selector"], optional: ["settleMs"], types: { selector: "selector", settleMs: "number" } },
-      input: { required: ["selector", "value"], optional: [], types: { selector: "selector", value: "string" } },
-      switch: { required: ["selector"], optional: [], types: { selector: "selector" } },
-      trigger: { required: ["selector"], optional: ["type", "detail"], types: { selector: "selector", type: "string" } },
-      slide: { required: ["selector", "value"], optional: [], types: { selector: "selector", value: "number" } },
+      tap: { required: ["selector"], optional: ["settleMs", ...LOCATE], types: { selector: "selector", settleMs: "number", text: "string", index: "int" } },
+      input: { required: ["selector", "value"], optional: [...LOCATE], types: { selector: "selector", value: "string", text: "string", index: "int" } },
+      switch: { required: ["selector"], optional: [...LOCATE], types: { selector: "selector", text: "string", index: "int" } },
+      trigger: { required: ["selector"], optional: ["type", "detail", ...LOCATE], types: { selector: "selector", type: "string", text: "string", index: "int" } },
+      slide: { required: ["selector", "value"], optional: [...LOCATE], types: { selector: "selector", value: "number", text: "string", index: "int" } },
+      longpress: { required: ["selector"], optional: ["duration", ...LOCATE], types: { selector: "selector", duration: "number", text: "string", index: "int" } },
+      swipe: {
+        required: ["selector"],
+        optional: ["direction", "distance", "duration", ...LOCATE],
+        types: { selector: "selector", direction: "string", distance: "number", duration: "number", text: "string", index: "int" },
+        check: (s, at) => s.direction !== void 0 && !DIRECTIONS.includes(s.direction) ? [`${at}.direction: \u53EA\u80FD\u662F ${DIRECTIONS.join(" / ")}`] : []
+      },
+      scroll: { required: [], optional: ["selector", "x", "y"], types: { selector: "selector", x: "number", y: "number" } },
+      network: {
+        required: ["mode"],
+        optional: ["latencyMs", "downloadKbps", "uploadKbps", "block"],
+        types: { mode: "string", latencyMs: "number", downloadKbps: "number", uploadKbps: "number", block: "array" },
+        check: (s, at) => {
+          if (!NET_MODES.includes(s.mode)) return [`${at}.mode: \u53EA\u80FD\u662F ${NET_MODES.join(" / ")}`];
+          const errs = [];
+          if (s.mode === "throttle") {
+            if (s.latencyMs === void 0 && s.downloadKbps === void 0 && s.uploadKbps === void 0) errs.push(`${at}: throttle \u81F3\u5C11\u63D0\u4F9B latencyMs / downloadKbps / uploadKbps \u4E4B\u4E00`);
+          } else if (s.mode !== "block") {
+            for (const k of ["latencyMs", "downloadKbps", "uploadKbps"]) if (s[k] !== void 0) errs.push(`${at}.${k}: \u53EA\u5728 mode \u4E3A throttle \u65F6\u53EF\u7528`);
+          }
+          if (s.mode === "block" && !(Array.isArray(s.block) && s.block.length)) errs.push(`${at}.block: mode \u4E3A block \u65F6\u5FC5\u586B\uFF08\u8981\u5C4F\u853D\u7684 URL \u901A\u914D\u7B26\u6570\u7EC4\uFF0C\u5982 ["*/api/user"]\uFF09`);
+          else if (s.mode !== "block" && s.block !== void 0) errs.push(`${at}.block: \u53EA\u5728 mode \u4E3A block \u65F6\u53EF\u7528`);
+          return errs;
+        }
+      },
+      callVm: { required: ["selector", "method"], optional: ["args"], types: { selector: "selector", method: "wxMethod", args: "array" } },
       back: { required: [], optional: [] },
       wait: { required: ["ms"], optional: [], types: { ms: "int" } },
-      waitFor: { required: ["selector"], optional: ["timeout", "gone"], types: { selector: "selector", timeout: "int", gone: "boolean" } },
-      assertText: { required: ["selector"], optional: ["contains", "equals", "matches", "missing", "notEmpty"], oneOf: ["contains", "equals", "matches", "missing", "notEmpty"], types: { selector: "selector", contains: "string", equals: "string", missing: "string", matches: "regex", notEmpty: "boolean" } },
+      waitFor: { required: ["selector"], optional: ["timeout", "gone", ...LOCATE], types: { selector: "selector", timeout: "int", gone: "boolean", text: "string", index: "int" } },
+      assertText: { required: ["selector"], optional: ["contains", "equals", "matches", "missing", "notEmpty", ...LOCATE], oneOf: ["contains", "equals", "matches", "missing", "notEmpty"], types: { selector: "selector", contains: "string", equals: "string", missing: "string", matches: "regex", notEmpty: "boolean", text: "string", index: "int" } },
       assertExists: { required: ["selector"], optional: [], types: { selector: "selector" } },
       assertMissing: { required: ["selector"], optional: [], types: { selector: "selector" } },
       assertPage: { required: ["path"], optional: [], types: { path: "string" } },
@@ -49720,6 +50013,7 @@ var require_steps = __commonJS({
       return path.relative(ctx.artifactsDir, await ctx.auto.screenshot(file));
     }
     async function visit(ctx) {
+      if (ctx.auto.installSetDataHook) await ctx.auto.installSetDataHook().catch(() => null);
       const p = await ctx.auto.top();
       if (p.pageId === ctx.lastPageId) return;
       ctx.lastPageId = p.pageId;
@@ -49745,12 +50039,26 @@ var require_steps = __commonJS({
       return [...a.attributes[0] ? ["#" + a.attributes[0]] : [], ...String(a.attributes[1] || "").split(/\s+/).filter(Boolean).map((c) => "." + c)];
     }
     async function withElement(auto, ctx, s, tagRe, fn) {
-      const el = await auto.element(s.selector);
-      if (tagRe && !tagRe.test(el.tagName)) throw new StepFail(`${s.selector} \u662F <${el.tagName}>\uFF0C\u8BE5 action \u4E0D\u9002\u7528`);
+      const el = await auto.locate(s.selector, { text: s.text, index: s.index });
+      if (tagRe && !tagRe.test(el.tagName || "")) throw new StepFail(`${auto.locateLabel(s.selector, s)} \u662F <${el.tagName}>\uFF0C\u8BE5 action \u4E0D\u9002\u7528`);
       touch(ctx, el.path, await keysOf(auto, el));
       return fn(el);
     }
     var valueOf = (auto, el, name = "value") => auto.send("Element.getProperties", { pageId: el.pageId, elementId: el.elementId, names: [name] }).then((r) => r.properties[0]);
+    var CALL_VM_FN = `function (sel, method, args) {
+  function pack(v) { try { return v === undefined ? null : JSON.parse(JSON.stringify(v)) } catch (e) { return String(v) } }
+  var pages = getCurrentPages(); var p = pages[pages.length - 1]
+  var c = null
+  try { c = p.selectComponent(sel) } catch (e) {}
+  if (!c) return { unsupported: true }
+  var vm = c.$vm || c
+  if (typeof vm[method] !== 'function') return { error: '\u7EC4\u4EF6 ' + sel + ' \u4E0A\u6CA1\u6709\u65B9\u6CD5 ' + method + '\uFF08\u53EF\u7528\u65B9\u6CD5: ' + Object.keys(vm).filter(function (k) { return typeof vm[k] === 'function' && !/^[_$]/.test(k) }).slice(0, 20).join(', ') + '\uFF09' }
+  try {
+    var r = vm[method].apply(vm, args || [])
+    if (r && typeof r.then === 'function') return r.then(function (v) { return { ok: true, result: pack(v), async: true } }, function (e) { return { error: '\u65B9\u6CD5\u8FD4\u56DE\u7684 Promise \u88AB\u62D2\u7EDD: ' + String(e && e.message || e) } })
+    return { ok: true, result: pack(r) }
+  } catch (e) { return { error: '\u8C03\u7528\u51FA\u9519: ' + String(e && e.message || e) } }
+}`;
     var HANDLERS = {
       async navigate(auto, ctx, s) {
         const method = s.method || "navigateTo";
@@ -49759,8 +50067,45 @@ var require_steps = __commonJS({
         return { path: norm(p.path), query: p.query || {}, depth: (await auto.stack()).length };
       },
       async tap(auto, ctx, s) {
-        const navigated = await withElement(auto, ctx, s, null, (el) => auto.tap(s.selector, s.settleMs));
+        const navigated = await withElement(auto, ctx, s, null, (el) => auto.tapElement(el, s.settleMs));
         return { navigated, page: norm((await auto.top()).path) };
+      },
+      async longpress(auto, ctx, s) {
+        return withElement(auto, ctx, s, null, async (el) => {
+          const r = await auto.longpress(el, s.duration === void 0 ? 700 : s.duration);
+          await auto.pause(400);
+          return r;
+        });
+      },
+      async swipe(auto, ctx, s) {
+        return withElement(auto, ctx, s, null, async (el) => {
+          const g = await auto.swipe(el, { direction: s.direction, distance: s.distance, duration: s.duration });
+          await auto.pause(300);
+          return g;
+        });
+      },
+      async scroll(auto, ctx, s) {
+        if (s.selector) return scrollView(ctx, s.selector, s.x, s.y);
+        await auto.send("App.callWxMethod", { method: "pageScrollTo", args: [{ scrollTop: s.y === void 0 ? 0 : s.y, ...s.x !== void 0 ? { scrollLeft: s.x } : {}, duration: 0 }] });
+        await auto.pause(500);
+        const v = await auto.callFunction(VIEWPORT_SCROLL_FN);
+        return { page: true, scrollTop: v && v.scrollTop, scrollLeft: v && v.scrollLeft };
+      },
+      async network(auto, ctx, s) {
+        if (!ctx.net) fail("\u7F51\u7EDC\u6A21\u62DF\u6CA1\u6709\u6267\u884C\uFF1A\u7F3A\u5C11\u4F1A\u8BDD\u5BF9\u8C61", "\u8FD9\u662F\u5DE5\u5177\u5185\u90E8\u95EE\u9898\uFF0C\u8BF7\u53CD\u9988\u7ED9\u7EF4\u62A4\u8005");
+        return ctx.net.apply(s);
+      },
+      async callVm(auto, ctx, s) {
+        const deadline = Date.now() + (s.timeoutMs === void 0 ? 8e3 : s.timeoutMs);
+        let r;
+        for (; ; ) {
+          r = await auto.callFunction(CALL_VM_FN, [s.selector, s.method, s.args || []]);
+          if (!r.unsupported || Date.now() >= deadline) break;
+          await auto.pause(250);
+        }
+        if (r.unsupported) fail(`\u672A\u627E\u5230\u7EC4\u4EF6\u5B9E\u4F8B ${s.selector}\uFF08selectComponent \u8FD4\u56DE\u7A7A\uFF09`, 'uni-app\uFF1Aselector \u7528\u7EC4\u4EF6\u5728\u9875\u9762\u4E0A\u7684 class \u6216 id\uFF08\u5982 ".box-host"\uFF09\u3002Taro \u4E0D\u652F\u6301 callVm\uFF08\u9875\u9762\u662F\u6574\u4F53\u81EA\u5B9A\u4E49\u7EC4\u4EF6\uFF0C\u4E1A\u52A1\u7EC4\u4EF6\u5B9E\u4F8B\u53D6\u4E0D\u5230\uFF09\uFF0C\u8BF7\u6539\u7528 callFunction \u8BBF\u95EE\u9875\u9762\u5B9E\u4F8B\uFF08getCurrentPages().pop().$vm\uFF09');
+        assert2(!r.error, r.error);
+        return { selector: s.selector, method: s.method, result: brief(r.result, 400), async: r.async || void 0 };
       },
       async input(auto, ctx, s) {
         return withElement(auto, ctx, s, INPUT_TAG, async (el) => {
@@ -49802,14 +50147,14 @@ var require_steps = __commonJS({
         const ms = s.timeout === void 0 ? 8e3 : s.timeout;
         const t0 = Date.now();
         while (Date.now() - t0 < ms) {
-          const has = await auto.exists(s.selector);
-          if (s.gone ? !has : has) return { selector: s.selector, waitedMs: Date.now() - t0 };
+          const has = await auto.exists(s.selector, { text: s.text, index: s.index });
+          if (s.gone ? !has : has) return { selector: targetOf(s), waitedMs: Date.now() - t0 };
           await auto.pause(300);
         }
-        throw new StepFail(s.gone ? `\u5143\u7D20 ${s.selector} \u5728 ${ms}ms \u5185\u4ECD\u5B58\u5728` : `\u5143\u7D20\u672A\u51FA\u73B0: ${s.selector}\uFF08${ms}ms\uFF09`);
+        throw new StepFail(s.gone ? `\u5143\u7D20 ${targetOf(s)} \u5728 ${ms}ms \u5185\u4ECD\u5B58\u5728` : `\u5143\u7D20\u672A\u51FA\u73B0: ${targetOf(s)}\uFF08${ms}ms\uFF09`);
       },
       async assertText(auto, ctx, s) {
-        const text = await auto.textOf(s.selector);
+        const text = await auto.textOf(s.selector, { text: s.text, index: s.index });
         const actual = `\u5B9E\u9645\u300C${trim(text, 120)}\u300D`;
         if (s.contains !== void 0) assert2(text.indexOf(String(s.contains)) > -1, `\u671F\u671B\u5305\u542B\u300C${s.contains}\u300D\uFF0C${actual}`);
         else if (s.missing !== void 0) assert2(text.indexOf(String(s.missing)) === -1, `\u671F\u671B\u4E0D\u5305\u542B\u300C${s.missing}\u300D\uFF0C${actual}`);
@@ -49876,8 +50221,52 @@ var require_steps = __commonJS({
       if (!SPEC[a]) throw new Error("\u7F3A\u5C11 " + a + " \u7684\u53C2\u6570\u5B9A\u4E49");
     });
     function targetOf(s) {
-      return s.selector || s.path || s.url || s.method || s.name || s.key || s.fn || "";
+      if (s.selector) return s.selector + (s.text !== void 0 ? `[text~="${s.text}"]` : "") + (s.index !== void 0 ? `[${s.index}]` : "");
+      return s.path || s.url || s.mode || s.method || s.name || s.key || s.fn || "";
     }
+    var fail = (msg, hint) => {
+      const e = new StepFail(msg);
+      e.hint = hint;
+      throw e;
+    };
+    var TAG_MAP = { view: "wx-view", text: "wx-text", image: "wx-image", button: "wx-button", "scroll-view": "wx-scroll-view", swiper: "wx-swiper", "input": "wx-input", textarea: "wx-textarea", navigator: "wx-navigator", form: "wx-form" };
+    var SCROLL_EXPR = (css, x, y) => `(function () {
+  var root = document.querySelector(${JSON.stringify(css)})
+  if (!root) return { missing: true }
+  var list = [root].concat([].slice.call(root.querySelectorAll('*')))
+  var hit = 0, max = 0, top = 0, left = 0
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    var vs = e.scrollHeight > e.clientHeight + 1, hs = e.scrollWidth > e.clientWidth + 1
+    if (!vs && !hs) continue
+    if (vs) { e.scrollTop = ${Number(y) || 0}; hit++; max = Math.max(max, e.scrollHeight - e.clientHeight); top = Math.max(top, e.scrollTop) }
+    if (hs) { e.scrollLeft = ${Number(x) || 0}; hit++; left = Math.max(left, e.scrollLeft) }
+  }
+  return { missing: false, hit: hit, maxScrollTop: max, scrollTop: top, scrollLeft: left }
+})()`;
+    async function scrollView(ctx, selector, x, y) {
+      if (!ctx.net) fail("scroll-view \u6EDA\u52A8\u6CA1\u6709\u6267\u884C\uFF1A\u7F3A\u5C11\u7F51\u7EDC/\u8C03\u8BD5\u7AEF\u53E3\u7684\u4F1A\u8BDD\u5BF9\u8C61", "\u8FD9\u662F\u5DE5\u5177\u5185\u90E8\u95EE\u9898\uFF0C\u8BF7\u53CD\u9988\u7ED9\u7EF4\u62A4\u8005");
+      let cdp;
+      try {
+        cdp = await ctx.net.debug();
+      } catch (e) {
+        fail("scroll-view \u6EDA\u52A8\u4F9D\u8D56\u5F00\u53D1\u8005\u5DE5\u5177\u7684\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3", `${e.message}\u3002\u9875\u9762\u7EA7\u6EDA\u52A8\u8BF7\u53BB\u6389 selector\uFF08scroll {y}\uFF09`);
+      }
+      const css = TAG_MAP[selector] || selector;
+      const pagePath = norm((await ctx.auto.top()).path);
+      const fr = (await cdp.targets()).find((t) => isRenderTarget(t, pagePath));
+      if (!fr) fail(`\u8C03\u8BD5\u7AEF\u53E3\u91CC\u6CA1\u627E\u5230\u9875\u9762 ${pagePath} \u7684\u6E32\u67D3\u5C42\u76EE\u6807\uFF08__pageframe__\uFF09`, "\u9875\u9762\u53EF\u80FD\u8FD8\u5728\u52A0\u8F7D\uFF0C\u5148\u52A0\u4E00\u6B65 wait \u540E\u91CD\u8BD5");
+      const sid = await cdp.attach(fr.targetId);
+      try {
+        const r = await cdp.evaluate(sid, SCROLL_EXPR(css, x, y));
+        if (r.missing) fail(`\u6E32\u67D3\u5C42\u91CC\u6CA1\u6709 ${selector} \u5BF9\u5E94\u7684\u8282\u70B9`, "scroll \u7684 selector \u8981\u6307\u5411 scroll-view \u672C\u8EAB\uFF08#id \u6216 .class\uFF09");
+        if (!r.hit) fail(`${selector} \u4E0D\u662F\u53EF\u6EDA\u52A8\u533A\u57DF\uFF08\u5185\u5BB9\u6CA1\u6709\u8D85\u51FA\u5BB9\u5668\uFF09`, "\u786E\u8BA4 scroll-view \u5185\u7684\u5185\u5BB9\u9AD8\u5EA6\u8D85\u8FC7\u5BB9\u5668\u9AD8\u5EA6");
+        return { via: "cdp", hit: r.hit, maxScrollTop: r.maxScrollTop, scrollTop: r.scrollTop, scrollLeft: r.scrollLeft };
+      } finally {
+        await cdp.detach(sid);
+      }
+    }
+    var VIEWPORT_SCROLL_FN = "function () { return new Promise(function (res) { wx.createSelectorQuery().selectViewport().scrollOffset(function (r) { res({ scrollTop: r.scrollTop, scrollLeft: r.scrollLeft }) }).exec() }) }";
     async function flushHooks(auto) {
       const hooks = await auto.drainHooks().catch(() => ({ errs: [], rej: [] }));
       for (const e of hooks.rej) auto._pushError({ kind: "unhandledRejection", message: e.message, stack: e.stack });
@@ -49893,6 +50282,7 @@ var require_steps = __commonJS({
       if (errs.length) throw new Error("\u6B65\u9AA4\u53C2\u6570\u6709\u8BEF\uFF0C\u672A\u6267\u884C\u4EFB\u4F55\u6B65\u9AA4\uFF1A\n" + errs.map((e) => "- " + e).join("\n"));
       const signal = ctx.signal || null;
       const out = [];
+      const sd0 = await auto.setDataStat(true).catch(() => null);
       for (let i = 0; i < steps.length; i++) {
         const s = steps[i];
         const t0 = Date.now();
@@ -49912,6 +50302,7 @@ var require_steps = __commonJS({
             r.hint = "\u9700\u8981 wxmp_attach_project \u91CD\u65B0\u5F00\u4F1A\u8BDD\uFF0C\u7136\u540E\u4ECE\u5934\u6267\u884C\u7528\u4F8B";
           } else if (e instanceof Cancelled) cancelled = true;
           else if (/no such element|not found|未出现|不存在/i.test(e.message)) r.hint = "\u7528 wxmp_inspect_page \u67E5\u770B\u5F53\u524D\u9875\u9762\u7684\u53EF\u7528\u9009\u62E9\u5668\uFF1B\u63A5\u53E3\u8FD4\u56DE\u540E\u624D\u6E32\u67D3\u7684\u8282\u70B9\u524D\u9762\u52A0 waitFor";
+          if (e.hint) r.hint = e.hint;
         }
         await sleep(200);
         await visit(ctx).catch(() => null);
@@ -49931,6 +50322,18 @@ var require_steps = __commonJS({
         out.push(r);
         if (opts.onProgress) await opts.onProgress(i + 1, steps.length, r).catch(() => null);
         if (r.status === "ERROR" || r.status !== "PASS" && opts.stopOnFail) break;
+      }
+      if (opts.stat) {
+        const sd1 = sd0 ? await auto.setDataStat().catch(() => null) : null;
+        if (sd1) {
+          opts.stat.setData = {
+            calls: sd1.n - sd0.n,
+            bytes: sd1.bytes - sd0.bytes,
+            maxBytes: sd1.maxSeq > sd0.n && sd1.maxSeq <= sd1.n ? sd1.max : 0,
+            // 首页挂载发生在钩子安装之前，统计不到；用例里带 navigate 的，跳转后新页面的挂载是完整的
+            partial: !steps.some((s) => s.action === "navigate")
+          };
+        }
       }
       return out;
     }
@@ -50014,6 +50417,30 @@ var require_report = __commonJS({
   ${cov.elements.untouched.length ? `<p class="muted">\u672A\u4EA4\u4E92\uFF1A${cov.elements.untouched.map(esc).join("\u3001")}</p>` : ""}
   ${cov.unselectable.length ? `<p class="muted">\u65E0 id/class\u3001\u65E0\u6CD5\u5B9A\u4F4D\u7684\u5143\u7D20\uFF08\u5EFA\u8BAE\u8865 id\uFF09\uFF1A${cov.unselectable.map(esc).join("\u3001")}</p>` : ""}`;
     }
+    var fmtBytes = (n) => n >= 1024 ? (n / 1024).toFixed(1) + "KB" : n + "B";
+    function renderSetData(sd, cases) {
+      if (!sd || !sd.cases) return '<p class="muted">\u672A\u7EDF\u8BA1</p>';
+      const rows = cases.filter((c) => c.setData).sort((a, b) => b.setData.bytes - a.setData.bytes).slice(0, 50).map((c) => `<tr>
+    <td>${esc(c.title)}${c.rerun ? ` <span class="badge">\u7B2C ${c.rerun.n}/${c.rerun.total} \u6B21</span>` : ""}</td><td>${c.setData.calls}</td><td class="mono">${fmtBytes(c.setData.bytes)}</td><td class="mono">${fmtBytes(c.setData.maxBytes)}</td>
+    <td>${c.setData.partial ? '<span class="badge warn">\u90E8\u5206</span> \u7528\u4F8B\u4E0D\u542B navigate\uFF0C\u9996\u9875\u6302\u8F7D\u524D\u7684\u8C03\u7528\u672A\u8BA1\u5165' : "\u5B8C\u6574"}</td>
+  </tr>`).join("");
+      return `<div>\u672C\u6B21\u4F1A\u8BDD\u5171 <b>${sd.cases}</b> \u6B21\u7528\u4F8B\u6267\u884C\uFF0CsetData \u8C03\u7528 <b>${sd.calls}</b> \u6B21\uFF0C\u6570\u636E\u91CF\u5408\u8BA1 <b>${fmtBytes(sd.bytes)}</b>\uFF0C\u5355\u6B21\u6700\u5927\u8F7D\u8377 <b>${fmtBytes(sd.maxBytes)}</b>\u3002</div>
+<h3>\u6309\u6570\u636E\u91CF\u6392\u5E8F\uFF08\u524D 50\uFF09</h3>
+<table><thead><tr><th>\u7528\u4F8B</th><th>\u8C03\u7528\u6B21\u6570</th><th>\u6570\u636E\u91CF</th><th>\u5355\u6B21\u6700\u5927</th><th>\u7EDF\u8BA1\u8303\u56F4</th></tr></thead><tbody>${rows}</tbody></table>
+<p class="muted">\u53E3\u5F84\uFF1A\u5305\u88C5\u9875\u9762\u539F\u578B\u4E0A\u7684 setData \u8BA1\u6570\uFF1B\u6570\u636E\u91CF = JSON.stringify(data) \u7684\u5B57\u7B26\u6570\uFF08\u8FD1\u4F3C\uFF09\u3002\u5355\u6B21\u8F7D\u8377\u8FC7\u5927\uFF08\u7ECF\u9A8C\u4E0A &gt; 100KB\uFF09\u6216\u8C03\u7528\u6B21\u6570\u8FC7\u591A\uFF0C\u662F setData \u6027\u80FD\u95EE\u9898\u7684\u5E38\u89C1\u6765\u6E90\uFF0C\u53EF\u7528\u5FAE\u4FE1\u5F00\u53D1\u8005\u5DE5\u5177\u7684\u300CTrace / \u8C03\u8BD5\u5668 \u2192 Memory\u300D\u8FDB\u4E00\u6B65\u786E\u8BA4\u3002</p>`;
+    }
+    function renderStability(st) {
+      if (!st || !st.rerunCases) return '<p class="muted">\u672C\u6B21\u6CA1\u6709\u91CD\u8DD1\u7684\u7528\u4F8B\uFF08wxmp_run_steps / wxmp_run_scenario \u4F20 rerun &gt; 1 \u65F6\uFF0C\u8FD9\u91CC\u7ED9\u51FA\u6BCF\u4E2A\u7528\u4F8B\u5404\u6B21\u6267\u884C\u7684\u7ED3\u679C\uFF09</p>';
+      const rows = st.cases.map((c) => `<tr>
+    <td>${esc(c.title)}</td><td>${c.reruns}</td><td>${Math.round(c.passRate * 100)}%</td>
+    <td>${c.runs.map((r) => `<span class="badge ${r.ok ? "ok" : "danger"}" title="${esc(r.isolation || "")}">\u7B2C ${r.run} \u6B21 ${r.ok ? "\u901A\u8FC7" : "\u5931\u8D25"}</span>`).join(" ")}</td>
+    <td class="mono">${c.runs.filter((r) => !r.ok).map((r) => `\u7B2C ${r.run} \u6B21\uFF1A\u6B65\u9AA4 ${r.failedSteps.join("\u3001")}`).join("\uFF1B") || "-"}</td>
+  </tr>`).join("");
+      const mark = (n, cls) => `<span class="badge ${cls}">${n} \u4E2A</span>`;
+      return `<div>\u91CD\u8DD1\u68C0\u67E5 ${st.rerunCases} \u4E2A\u7528\u4F8B\uFF1A${mark(st.stable, "ok")} \u6BCF\u6B21\u90FD\u901A\u8FC7 \xB7 ${mark(st.flaky, "warn")} \u5076\u53D1\u5931\u8D25 \xB7 ${mark(st.alwaysFailed, "danger")} \u6BCF\u6B21\u90FD\u5931\u8D25</div>
+<table><thead><tr><th>\u7528\u4F8B</th><th>\u6267\u884C\u6B21\u6570</th><th>\u901A\u8FC7\u7387</th><th>\u5404\u6B21\u6267\u884C</th><th>\u5931\u8D25\u6B65\u9AA4</th></tr></thead><tbody>${rows}</tbody></table>
+<p class="muted">\u5076\u53D1\u5931\u8D25\uFF08\u901A\u8FC7\u7387\u5728 0 \u548C 1 \u4E4B\u95F4\uFF09\u7684\u7528\u4F8B\uFF0C\u591A\u534A\u4F9D\u8D56\u4E86\u672A\u7B49\u5F85\u7684\u5F02\u6B65\u6E32\u67D3\u3001\u968F\u673A\u6570\u636E\u3001\u6216\u4E0A\u4E00\u6B21\u6267\u884C\u6B8B\u7559\u7684\u72B6\u6001\uFF1B\u5EFA\u8BAE\u5728\u64CD\u4F5C\u540E\u52A0 waitFor\uFF0C\u5E76\u628A\u7528\u4F8B\u4F9D\u8D56\u7684 mock / storage \u5199\u8FDB\u6B65\u9AA4\u5F00\u5934\u3002</p>`;
+    }
     function renderJsCoverage(js, artifactsDir) {
       if (!js) return "";
       const pct = (x) => `${x.covered}/${x.total}\uFF08${x.pct}%\uFF09`;
@@ -50025,6 +50452,7 @@ var require_report = __commonJS({
     }
     function buildHtml(o) {
       const st = o.summary;
+      const sd = st.setData || null;
       const kpis = [
         { k: st.steps, v: "\u6B65\u9AA4" },
         { k: st.passed, v: "\u901A\u8FC7" },
@@ -50032,7 +50460,8 @@ var require_report = __commonJS({
         { k: st.exceptions, v: "\u5F02\u5E38", danger: st.exceptions > 0 },
         { k: st.coverage && st.coverage.pages.defined ? Math.round(st.coverage.pages.visited / st.coverage.pages.defined * 100) + "%" : "-", v: "\u9875\u9762\u8BBF\u95EE" },
         { k: st.coverage && st.coverage.elements.pct != null ? st.coverage.elements.pct + "%" : "-", v: "\u5143\u7D20\u4EA4\u4E92" },
-        { k: st.jsCoverage ? st.jsCoverage.totals.lines.pct + "%" : "-", v: "JS \u884C\u8986\u76D6" }
+        { k: st.jsCoverage ? st.jsCoverage.totals.lines.pct + "%" : "-", v: "JS \u884C\u8986\u76D6" },
+        { k: st.stability && st.stability.flaky ? st.stability.flaky : "-", v: "\u5076\u53D1\u5931\u8D25", danger: st.stability && st.stability.flaky > 0 }
       ].map((x) => `<div class="kpi${x.danger ? " danger" : ""}"><b>${esc(x.k)}</b><span>${esc(x.v)}</span></div>`).join("");
       return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -50071,6 +50500,8 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:28px}
 <div class="kpis">${kpis}</div>
 <section><h2>\u6D4B\u8BD5\u6B65\u9AA4</h2>${renderCases(o.cases, o.artifactsDir, o.embedAll)}</section>
 <section><h2>\u5F02\u5E38\uFF08${o.exceptions.length}${o.expectedExceptions ? `\uFF0C\u5176\u4E2D\u9884\u671F\u5185 ${o.expectedExceptions}` : ""}\uFF09</h2>${renderExceptions(o.exceptions, o)}</section>
+<section><h2>setData \u6027\u80FD</h2>${renderSetData(sd, o.cases)}</section>
+<section><h2>\u91CD\u8DD1\u7ED3\u679C</h2>${renderStability(st.stability)}</section>
 <section><h2>\u8BBF\u95EE\u8986\u76D6\u7387</h2>${renderCoverage(st.coverage) || '<p class="muted">\u672A\u7EDF\u8BA1</p>'}
 ${st.jsCoverage ? `<h3>JS \u7CBE\u786E\u8986\u76D6\u7387\uFF08V8 Profiler\uFF0C${st.jsCoverage.fromStart ? "\u81EA\u542F\u52A8\u7D2F\u8BA1" : "\u81EA\u5F00\u542F\u7EDF\u8BA1\u65F6\u8D77"}\uFF09</h3><div>\u884C ${st.jsCoverage.totals.lines.pct}%\uFF08${st.jsCoverage.totals.lines.covered}/${st.jsCoverage.totals.lines.total}\uFF09 \xB7 \u5206\u652F ${st.jsCoverage.totals.branches.pct}% \xB7 \u51FD\u6570 ${st.jsCoverage.totals.functions.pct}%</div>${renderJsCoverage(st.jsCoverage, o.artifactsDir)}` : `<p class="muted">JS \u8986\u76D6\u7387\uFF1A${esc(st.jsCoverageError || (st.coverage ? st.coverage.note.js : "\u672A\u5F00\u542F"))}</p>`}
 ${st.jsCoverage ? "" : `<p class="muted">\u8BF4\u660E\uFF1A\u8FD9\u91CC\u7528\u300C\u8BBF\u95EE\u8FC7\u7684\u9875\u9762 / \u4EA4\u4E92\u8FC7\u7684\u5143\u7D20\u300D\u66FF\u4EE3\u51FD\u6570\u7EA7\u8986\u76D6\uFF1B\u9700\u8981\u884C / \u5206\u652F / \u51FD\u6570\u8986\u76D6\u7387\u65F6\uFF0Cwxmp_attach_project \u4F20 coverage: true\u3002</p>`}</section>
@@ -52201,9 +52632,8 @@ var require_png = __commonJS({
 var require_longshot = __commonJS({
   "lib/longshot.js"(exports2, module2) {
     var fs = require("fs");
-    var http = require("http");
     var path = require("path");
-    var WebSocket = require_ws();
+    var { Cdp, getJson } = require_cdp();
     var { PNG } = require_png();
     var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     var safeDecode = (s) => {
@@ -52229,84 +52659,9 @@ var require_longshot = __commonJS({
     function pngSize(buf) {
       return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
     }
-    function getJson(url, timeoutMs = 5e3) {
-      return new Promise((res, rej) => {
-        const req = http.get(url, (r) => {
-          let s = "";
-          r.setEncoding("utf8");
-          r.on("data", (d) => s += d);
-          r.on("end", () => {
-            try {
-              res(JSON.parse(s));
-            } catch (e) {
-              rej(new Error("\u8C03\u8BD5\u7AEF\u53E3\u8FD4\u56DE\u5F02\u5E38\u6570\u636E"));
-            }
-          });
-        });
-        req.on("error", rej);
-        req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout")));
-      });
-    }
     var NO_DEBUG = (port) => `\u8FDE\u4E0D\u4E0A\u5F00\u53D1\u8005\u5DE5\u5177\u7684\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3 127.0.0.1:${port}\uFF0CfullPage \u6574\u9875\u622A\u56FE\u4F9D\u8D56\u5B83\uFF1A\u5148\u5B8C\u5168\u9000\u51FA\u5FAE\u4FE1\u5F00\u53D1\u8005\u5DE5\u5177\uFF0C\u518D\u7528\u8C03\u8BD5\u6A21\u5F0F\u542F\u52A8\uFF1A
 open -a wechatwebdevtools --args --remote-debugging-port=${port}
 \u666E\u901A\u622A\u56FE\uFF08\u4E0D\u5E26 fullPage\uFF09\u4E0D\u53D7\u5F71\u54CD\u3002`;
-    var Ws = class {
-      constructor(url) {
-        this.ws = new WebSocket(url, { perMessageDeflate: false, maxPayload: 128 * 1024 * 1024 });
-        this.seq = 0;
-        this.pending = /* @__PURE__ */ new Map();
-      }
-      connect(timeoutMs = 1e4) {
-        return new Promise((res, rej) => {
-          const t = setTimeout(() => rej(new Error("\u8FDE\u63A5\u8C03\u8BD5\u76EE\u6807\u8D85\u65F6")), timeoutMs);
-          this.ws.once("open", () => {
-            clearTimeout(t);
-            res();
-          });
-          this.ws.once("error", (e) => {
-            clearTimeout(t);
-            rej(new Error("\u8FDE\u63A5\u8C03\u8BD5\u76EE\u6807\u5931\u8D25: " + e.message));
-          });
-          this.ws.on("message", (d) => {
-            let m;
-            try {
-              m = JSON.parse(d);
-            } catch (e) {
-              return;
-            }
-            if (m.id && this.pending.has(m.id)) {
-              const p = this.pending.get(m.id);
-              this.pending.delete(m.id);
-              clearTimeout(p.t);
-              m.error ? p.rej(new Error(m.error.message)) : p.res(m.result);
-            }
-          });
-        });
-      }
-      send(method, params = {}, timeoutMs = 25e3) {
-        const id = ++this.seq;
-        return new Promise((res, rej) => {
-          const t = setTimeout(() => {
-            this.pending.delete(id);
-            rej(new Error(method + " \u8D85\u65F6"));
-          }, timeoutMs);
-          this.pending.set(id, { res, rej, t });
-          this.ws.send(JSON.stringify({ id, method, params }), (e) => {
-            if (e) {
-              clearTimeout(t);
-              this.pending.delete(id);
-              rej(e);
-            }
-          });
-        });
-      }
-      close() {
-        try {
-          this.ws.close();
-        } catch (e) {
-        }
-      }
-    };
     function contentStats(png, { x0 = 0, y0 = 0, x1, y1 } = {}) {
       x1 = Math.min(x1 == null ? png.width : x1, png.width);
       y1 = Math.min(y1 == null ? png.height : y1, png.height);
@@ -52357,8 +52712,8 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
         }
         const proj = targets.find((t) => t.type === "page" && /electron-project\.html/.test(t.url) && safeDecode(t.url).includes(this.ideProject));
         if (!proj) throw new Error("\u8C03\u8BD5\u7AEF\u53E3\u91CC\u6CA1\u627E\u5230\u672C\u9879\u76EE\u7684\u5DE5\u7A0B\u7A97\u53E3\u76EE\u6807\uFF08electron-project.html\uFF09\u3002\u8BF7\u786E\u8BA4\u5F00\u53D1\u8005\u5DE5\u5177\u6B63\u6253\u5F00\u8BE5\u5DE5\u7A0B");
-        const win = new Ws(proj.webSocketDebuggerUrl);
-        await win.connect();
+        const win = new Cdp();
+        await win.connect({ url: proj.webSocketDebuggerUrl });
         const evW = async (expr) => (await win.send("Runtime.evaluate", { expression: expr, returnByValue: true })).result.value;
         const resetScroll = () => evW(`document.documentElement.scrollTop = 0; document.body.scrollTop = 0; 'ok'`);
         const captureWin = async () => PNG.sync.read(Buffer.from((await win.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
@@ -52412,8 +52767,8 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
             const srcs = String(await evW(`JSON.stringify([].slice.call(document.querySelectorAll('webview')).map(function(x){ return String(x.src || '').slice(0, 90) }))`).catch(() => "[]"));
             throw new Error(`\u9875\u9762\u6E32\u67D3\u5C42 15s \u5185\u672A\u5C31\u7EEA\uFF08${lastNote}\uFF09\u3002\u9875\u9762\u521A\u5207\u6362\u65F6\u9AA8\u67B6\u9875\u8981\u51E0\u79D2\u52A0\u8F7D\uFF0C\u7A0D\u540E\u91CD\u8BD5\u6216\u5728\u622A\u56FE\u524D\u52A0\u4E00\u6B65 wait\u3002\u5F53\u524D webview: ${srcs}`);
           }
-          page = new Ws(pfUrl);
-          await page.connect();
+          page = new Cdp();
+          await page.connect({ url: pfUrl });
           const evP = async (expr) => (await page.send("Runtime.evaluate", { expression: expr, returnByValue: true })).result.value;
           const WFIND = wvExpr(pagePath);
           const sys = await this.auto.send("App.callWxMethod", { method: "getSystemInfoSync", args: [] }, 8e3).catch(() => null);
@@ -73858,10 +74213,8 @@ var require_lcovonly = __commonJS({
 var require_jscov = __commonJS({
   "lib/jscov.js"(exports2, module2) {
     var fs = require("fs");
-    var http = require("http");
     var path = require("path");
     var { createHash } = require("crypto");
-    var WebSocket = require_ws();
     var { parse: parse2 } = (init_lib(), __toCommonJS(lib_exports));
     var { SourceMapConsumer } = require_source_map();
     var V8ToIstanbul = require_v8_to_istanbul2();
@@ -73897,31 +74250,7 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
         return null;
       }
     };
-    var getJson = (url) => new Promise((res, rej) => {
-      const req = http.get(url, (r) => {
-        let s = "";
-        r.setEncoding("utf8");
-        r.on("data", (d) => {
-          s += d;
-        });
-        r.on("end", () => {
-          try {
-            res(JSON.parse(s));
-          } catch (e) {
-            rej(e);
-          }
-        });
-      });
-      req.on("error", rej);
-      req.setTimeout(3e3, () => req.destroy(new Error("timeout")));
-    });
-    var debugVersion = async (port) => {
-      try {
-        return await getJson(`http://127.0.0.1:${port}/json/version`);
-      } catch (e) {
-        return null;
-      }
-    };
+    var { Cdp, debugVersion } = require_cdp();
     function hashIndex(dir, out = /* @__PURE__ */ new Map()) {
       let names = [];
       try {
@@ -74418,51 +74747,15 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
       async connect() {
         const v = await debugVersion(this.port);
         if (!v) throw new Error(NO_DEBUG_PORT(this.port));
-        const ws = new WebSocket(v.webSocketDebuggerUrl);
-        await new Promise((res, rej) => {
-          const timer = setTimeout(() => rej(new Error("\u8FDE\u63A5\u8C03\u8BD5\u7AEF\u53E3\u8D85\u65F6")), 1e4);
-          ws.once("open", () => {
-            clearTimeout(timer);
-            res();
-          });
-          ws.once("error", (e) => {
-            clearTimeout(timer);
-            rej(new Error("\u8FDE\u63A5\u8C03\u8BD5\u7AEF\u53E3\u5931\u8D25: " + e.message));
-          });
-        });
-        this.ws = ws;
-        this.pending = /* @__PURE__ */ new Map();
-        this.seq = 0;
-        ws.on("message", (d) => this._on(d));
-        ws.on("close", () => {
-          this.closed = true;
-          for (const p of this.pending.values()) {
-            clearTimeout(p.timer);
-            p.rej(new Error("\u8C03\u8BD5\u8FDE\u63A5\u5DF2\u65AD\u5F00"));
-          }
-          this.pending.clear();
-        });
+        this.cdp = new Cdp();
+        await this.cdp.connect({ url: v.webSocketDebuggerUrl });
+        this.cdp.on((method, params, sessionId) => this._on({ method, params, sessionId }));
         const { targetInfos } = await this.send("Target.getTargets");
         this.existing = new Set(targetInfos.map((t) => t.targetId));
         await this.send("Target.setAutoAttach", AUTO);
       }
       send(method, params = {}, sessionId) {
-        if (this.closed) return Promise.reject(new Error("\u8C03\u8BD5\u8FDE\u63A5\u5DF2\u65AD\u5F00"));
-        const id = ++this.seq;
-        return new Promise((res, rej) => {
-          const timer = setTimeout(() => {
-            this.pending.delete(id);
-            rej(new Error(`${method} \u8D85\u65F6`));
-          }, 3e4);
-          this.pending.set(id, { res, rej, timer });
-          this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }), (e) => {
-            if (e) {
-              clearTimeout(timer);
-              this.pending.delete(id);
-              rej(e);
-            }
-          });
-        });
+        return this.cdp.send(method, params, sessionId);
       }
       isProjectPage(t) {
         return t.type === "page" && /electron-project\.html/.test(t.url) && safeDecode(t.url).includes(this.ideProject);
@@ -74662,13 +74955,637 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
       }
       close() {
         this.closed = true;
-        try {
-          this.ws.close();
-        } catch (e) {
-        }
+        if (this.cdp) this.cdp.close();
       }
     };
     module2.exports = { JsCoverage, toCoverage, summarize, writeArtifacts, debugVersion, NO_DEBUG_PORT, LOGIC_URL };
+  }
+});
+
+// lib/network.js
+var require_network = __commonJS({
+  "lib/network.js"(exports2, module2) {
+    var { Cdp, isLogicTarget } = require_cdp();
+    var NO_DEBUG = (port) => `\u7F51\u7EDC\u6A21\u62DF\u4F9D\u8D56\u5F00\u53D1\u8005\u5DE5\u5177\u7684\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3 127.0.0.1:${port}\uFF1A\u5148\u5B8C\u5168\u9000\u51FA\u5FAE\u4FE1\u5F00\u53D1\u8005\u5DE5\u5177\uFF0C\u518D\u7528\u8C03\u8BD5\u6A21\u5F0F\u542F\u52A8\uFF1A
+open -a wechatwebdevtools --args --remote-debugging-port=${port}
+\u6A21\u62DF\u63A5\u53E3\u8FD4\u56DE\u53EF\u4EE5\u6539\u7528 mock \u6B65\u9AA4\uFF08mock request\uFF09\uFF0C\u4F46\u90A3\u662F\u66FF\u6362\u8FD4\u56DE\u503C\uFF0C\u4E0D\u662F\u771F\u5B9E\u7F51\u7EDC\u3002`;
+    var NetworkEmulator = class {
+      constructor({ port, log = () => {
+      } }) {
+        this.port = port;
+        this.log = log;
+        this.cdp = null;
+        this.targetId = null;
+        this.sid = null;
+        this.active = null;
+        this.error = null;
+      }
+      // 调试端口可用时的浏览器级连接（scroll-view 滚动等也用它）
+      async debug() {
+        if (this.cdp && !this.cdp.closed) return this.cdp;
+        const cdp = new Cdp();
+        await cdp.connect({ port: this.port });
+        this.cdp = cdp;
+        return cdp;
+      }
+      // 连接调试端口并找到本项目的逻辑层目标；失败时 this.error 说明原因
+      async _ready() {
+        if (this.cdp && !this.cdp.closed && this.targetId) return this.cdp;
+        let cdp;
+        try {
+          cdp = await this.debug();
+        } catch (e) {
+          this.error = NO_DEBUG(this.port);
+          throw new Error(this.error);
+        }
+        const logic = (await cdp.targets()).filter(isLogicTarget);
+        if (logic.length !== 1) {
+          this.error = logic.length ? "\u5F00\u53D1\u8005\u5DE5\u5177\u91CC\u5F00\u7740\u591A\u4E2A\u9879\u76EE\u7A97\u53E3\uFF0C\u5206\u4E0D\u6E05\u54EA\u4E2A\u903B\u8F91\u5C42\u662F\u672C\u9879\u76EE\u7684\uFF1B\u8BF7\u5173\u95ED\u5176\u4ED6\u9879\u76EE\u540E\u91CD\u8BD5" : "\u6CA1\u6709\u627E\u5230\u5C0F\u7A0B\u5E8F\u903B\u8F91\u5C42\u76EE\u6807\uFF08appservice\uFF09\uFF0C\u8BF7\u786E\u8BA4\u9879\u76EE\u5DF2\u5728\u5F00\u53D1\u8005\u5DE5\u5177\u91CC\u6253\u5F00";
+          throw new Error(this.error);
+        }
+        this.targetId = logic[0].targetId;
+        this.error = null;
+        return cdp;
+      }
+      // 在逻辑层目标上执行。始终用同一个附着会话：屏蔽列表等状态是按会话保存的，
+      // 换一个新会话去清除，旧会话上的设置仍然生效
+      async _run(fn) {
+        const cdp = await this._ready();
+        try {
+          return await fn(cdp, this.sid || (this.sid = await cdp.attach(this.targetId)));
+        } catch (e) {
+          this.targetId = null;
+          this.sid = null;
+          const c2 = await this._ready();
+          this.sid = await c2.attach(this.targetId);
+          return fn(c2, this.sid);
+        }
+      }
+      // spec 即 network 步骤的参数；返回生效的配置
+      async apply(spec) {
+        const { mode } = spec;
+        const conds = { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+        if (mode === "offline") Object.assign(conds, { offline: true, downloadThroughput: 0, uploadThroughput: 0 });
+        else if (mode === "throttle") Object.assign(conds, {
+          latency: spec.latencyMs || 0,
+          downloadThroughput: spec.downloadKbps ? spec.downloadKbps * 1024 : -1,
+          uploadThroughput: spec.uploadKbps ? spec.uploadKbps * 1024 : -1
+        });
+        const urls = mode === "block" ? spec.block : [];
+        await this._run(async (cdp, sid) => {
+          await cdp.send("Network.enable", {}, sid);
+          await cdp.send("Network.emulateNetworkConditions", conds, sid);
+          await cdp.send("Network.setBlockedURLs", { urls }, sid);
+        });
+        this.active = mode === "online" ? null : { ...spec };
+        this.log(`network ${mode}`);
+        const detail = { mode, via: "cdp" };
+        if (mode === "throttle") Object.assign(detail, { latencyMs: conds.latency, downloadKbps: spec.downloadKbps || null, uploadKbps: spec.uploadKbps || null });
+        if (mode === "block") detail.blocked = urls;
+        return detail;
+      }
+      // 还原为正常网络
+      async restore() {
+        this.active = null;
+        if (!this.cdp || this.cdp.closed || !this.targetId) return false;
+        try {
+          await this._run(async (cdp, sid) => {
+            await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, sid);
+            await cdp.send("Network.setBlockedURLs", { urls: [] }, sid);
+          });
+          return true;
+        } catch (e) {
+          this.error = e.message;
+          return false;
+        }
+      }
+      close() {
+        this.active = null;
+        if (this.cdp) this.cdp.close();
+      }
+    };
+    module2.exports = { NetworkEmulator, NO_DEBUG };
+  }
+});
+
+// lib/scenario.js
+var require_scenario = __commonJS({
+  "lib/scenario.js"(exports2, module2) {
+    var { validateSteps } = require_steps();
+    function loadScenario(file) {
+      let text;
+      try {
+        text = require("fs").readFileSync(file, "utf8");
+      } catch (e) {
+        throw new Error(`\u8BFB\u4E0D\u5230\u573A\u666F\u6587\u4EF6 ${file}\uFF1A${e.message}`);
+      }
+      try {
+        return JSON.parse(text.replace(/^\uFEFF/, ""));
+      } catch (e) {
+        throw new Error(`\u573A\u666F\u6587\u4EF6 ${file} \u4E0D\u662F\u5408\u6CD5 JSON\uFF08\u4E0D\u652F\u6301\u6CE8\u91CA\uFF09\uFF1A${e.message}`);
+      }
+    }
+    var isSteps = (v) => v === void 0 || Array.isArray(v);
+    function compile(scenario, { only, rerun } = {}) {
+      if (!scenario || typeof scenario !== "object" || Array.isArray(scenario)) return { errors: ["\u573A\u666F\u6587\u4EF6\u9876\u5C42\u5E94\u4E3A\u5BF9\u8C61 {name, given, cases}"] };
+      const errors = [];
+      if (!Array.isArray(scenario.cases) || !scenario.cases.length) errors.push("cases \u5E94\u4E3A\u975E\u7A7A\u6570\u7EC4");
+      if (!isSteps(scenario.given)) errors.push("\u9876\u5C42 given \u5E94\u4E3A\u6B65\u9AA4\u6570\u7EC4");
+      const base = scenario.given || [];
+      const keys = [].concat(only || []).map(String);
+      let skipped = 0;
+      const cases = [];
+      for (const c of Array.isArray(scenario.cases) ? scenario.cases : []) {
+        const at = `cases[${cases.length + skipped}]`;
+        if (!c || typeof c !== "object" || Array.isArray(c)) {
+          errors.push(`${at} \u5E94\u4E3A\u5BF9\u8C61 {title, given, when, then}`);
+          continue;
+        }
+        if (typeof c.title !== "string" || !c.title.trim()) {
+          errors.push(`${at}.title \u5FC5\u586B`);
+          continue;
+        }
+        if (keys.length && !keys.some((k) => c.title.includes(k))) {
+          skipped++;
+          continue;
+        }
+        const label = `cases\u300C${c.title}\u300D`;
+        for (const k of ["given", "when", "then"]) if (!isSteps(c[k])) errors.push(`${label}.${k} \u5E94\u4E3A\u6B65\u9AA4\u6570\u7EC4`);
+        if (c.rerun !== void 0 && !(Number.isInteger(c.rerun) && c.rerun >= 1 && c.rerun <= 10)) errors.push(`${label}.rerun \u5E94\u4E3A 1 ~ 10 \u7684\u6574\u6570`);
+        const steps = [...base, ...c.given || [], ...c.when || [], ...c.then || []];
+        if (!steps.length) {
+          errors.push(`${label} \u6CA1\u6709\u4EFB\u4F55\u6B65\u9AA4\uFF08given / when / then \u81F3\u5C11\u7ED9\u4E00\u4E2A\uFF09`);
+          continue;
+        }
+        errors.push(...validateSteps(steps).map((e) => `${label}\uFF1A${e}`));
+        cases.push({ title: c.title, steps, rerun: rerun || c.rerun || 1 });
+      }
+      return errors.length ? { errors } : { name: scenario.name || "", cases, all: (scenario.cases || []).length };
+    }
+    module2.exports = { loadScenario, compile };
+  }
+});
+
+// lib/behavior.js
+var require_behavior = __commonJS({
+  "lib/behavior.js"(exports2, module2) {
+    var fs = require("fs");
+    var path = require("path");
+    var SKIP_DIR = /^(node_modules|dist|build|\.git|\.wx-autotest|coverage|miniprogram_npm|unpackage)$/;
+    var TEST_FILE = /(^|\/__tests__\/[^/]+|\.(test|spec))\.[cm]?[jt]sx?$/;
+    var MAX_FILES = 200;
+    var MAX_CASES = 300;
+    var BLOCK_RE = /```json\s*\n([\s\S]*?)\n```/;
+    function parseCases(file, text) {
+      const cases = [];
+      const stack = [];
+      const lines = text.split("\n");
+      const re = /^(\s*)(x?)(describe|it|test)((?:\.\w+)*)\s*\(\s*(['"`])([^'"`]*)\5/;
+      for (let i = 0; i < lines.length && cases.length < MAX_CASES; i++) {
+        const m = re.exec(lines[i]);
+        if (!m) continue;
+        const mods = m[4] || "";
+        if (m[3] === "describe") {
+          if (m[2]) continue;
+          while (stack.length && stack[stack.length - 1].indent >= m[1].length) stack.pop();
+          stack.push({ indent: m[1].length, title: m[6] });
+          continue;
+        }
+        const fullTitle = [...stack.map((s) => s.title), m[6]].join(" \u203A ");
+        const skipped = !!m[2] || /\.skip\b/.test(mods);
+        cases.push({ file, line: i + 1, title: m[6], fullTitle, skipped, todo: /\.todo\b/.test(mods), each: /\.each\b/.test(mods) });
+      }
+      return cases;
+    }
+    function scanUnitTests(root) {
+      const files = [];
+      const walk = (dir, depth) => {
+        if (depth > 12 || files.length >= MAX_FILES) return;
+        let names;
+        try {
+          names = fs.readdirSync(dir, { withFileTypes: true });
+        } catch (e) {
+          return;
+        }
+        for (const n of names) {
+          const p = path.join(dir, n.name);
+          if (n.isDirectory()) {
+            if (!SKIP_DIR.test(n.name) && !n.name.startsWith(".")) walk(p, depth + 1);
+            continue;
+          }
+          const rel = path.relative(root, p).split(path.sep).join("/");
+          if (!TEST_FILE.test(rel) || /(config|setup|teardown)/i.test(n.name)) continue;
+          let cases = [];
+          try {
+            cases = parseCases(p, fs.readFileSync(p, "utf8"));
+          } catch (e) {
+          }
+          files.push({ file: p, rel, cases });
+        }
+      };
+      if (root && fs.existsSync(root)) walk(root, 0);
+      files.sort((a, b) => a.rel.localeCompare(b.rel));
+      return { files, cases: files.flatMap((f) => f.cases) };
+    }
+    var cell = (v, n = 120) => String(v == null ? "" : v).replace(/\|/g, "\\|").replace(/\s+/g, " ").slice(0, n);
+    function buildPlanMd({ project, framework, tests, pages, pageEls, isTab, planFile }) {
+      const active = tests.cases.filter((c) => !c.skipped);
+      const lines = [
+        `# \u884C\u4E3A\u6D4B\u8BD5\u5B9E\u65BD\u65B9\u6848 \xB7 ${path.basename(project)}`,
+        "",
+        "> \u672C\u6587\u6863\u7531 wxmp_plan_behavior \u751F\u6210\uFF0C**\u9700\u8981\u5BA1\u6838\u540E\u624D\u4F1A\u6267\u884C**\u3002\u53EF\u4EE5\u76F4\u63A5\u4FEE\u6539\u672C\u6587\u6863\u672B\u5C3E\u7684 JSON\uFF08\u8865\u5145\u64CD\u4F5C\u6B65\u9AA4\u4E0E\u9884\u671F\u7ED3\u679C\u3001\u589E\u5220\u7528\u4F8B\uFF09\u3002",
+        `> \u5BA1\u6838\u901A\u8FC7\u540E\u8C03\u7528 \`wxmp_run_behavior {file: "${planFile}", approved: true}\`\u3002\u672A\u83B7\u786E\u8BA4\u4E0D\u4F1A\u6267\u884C\u3002`,
+        "",
+        "## 1. \u8303\u56F4",
+        "",
+        `- \u5DE5\u7A0B\uFF1A${project}\uFF08${framework}\uFF09`,
+        `- \u9875\u9762\uFF1A${pages.join("\u3001") || "\u65E0"}`,
+        tests.files.length ? `- \u5355\u5143\u6D4B\u8BD5\uFF1A${tests.files.length} \u4E2A\u6587\u4EF6\uFF0C${tests.cases.length} \u6761\u7528\u4F8B\uFF08\u8DF3\u8FC7\u6216\u5F85\u529E\u7684 ${tests.cases.length - active.length} \u6761\uFF09` : "- \u5355\u5143\u6D4B\u8BD5\uFF1A**\u672A\u53D1\u73B0\u5355\u5143\u6D4B\u8BD5**\uFF08\u67E5\u627E\u89C4\u5219\uFF1A`*.test.*`\u3001`*.spec.*`\u3001`__tests__/` \u76EE\u5F55\uFF09\u3002\u672C\u65B9\u6848\u7684\u7528\u4F8B\u53EA\u5305\u542B\u9875\u9762\u57FA\u7EBF\u68C0\u67E5\uFF0C\u9700\u8981\u8865\u5145\u4E1A\u52A1\u7528\u4F8B\u3002",
+        "",
+        "## 2. \u5355\u5143\u6D4B\u8BD5\u6E05\u5355",
+        ""
+      ];
+      if (!tests.cases.length) lines.push("\u65E0\u3002", "");
+      else {
+        lines.push("| \u6587\u4EF6 | \u884C | \u7528\u4F8B | \u72B6\u6001 |", "|---|---|---|---|");
+        for (const c of tests.cases) lines.push(`| ${cell(path.relative(project, c.file), 80)} | ${c.line} | ${cell(c.fullTitle)} | ${c.skipped ? "\u8DF3\u8FC7" : c.todo ? "\u5F85\u529E" : c.each ? "\u53C2\u6570\u5316" : "\u6709\u6548"} |`);
+        lines.push("");
+      }
+      lines.push("## 3. \u884C\u4E3A\u7528\u4F8B", "", "\u72B6\u6001\u4E3A\u300C\u5F85\u8865\u5145\u300D\u7684\u7528\u4F8B\u7531\u5355\u5143\u6D4B\u8BD5\u8F6C\u6362\u800C\u6765\uFF0C\u53EA\u6709\u524D\u7F6E\u6B65\u9AA4\uFF0C\u64CD\u4F5C\u548C\u9884\u671F\u7ED3\u679C\u9700\u8981\u5BA1\u6838\u65F6\u8865\u9F50\uFF08\u5728 JSON \u91CC\u586B `when` \u548C `then`\uFF09\u3002", "", "| # | \u7528\u4F8B | \u9875\u9762 | \u6765\u6E90 | \u72B6\u6001 |", "|---|---|---|---|---|");
+      const cases = buildCases({ tests, pages, isTab });
+      cases.forEach((c, i) => lines.push(`| ${i + 1} | ${cell(c.title)} | ${c.page || "-"} | ${c.source ? `${cell(path.relative(project, c.source.file), 60)}:${c.source.line}` : "-"} | ${c.draft ? "\u5F85\u8865\u5145" : "\u53EF\u76F4\u63A5\u6267\u884C"} |`));
+      lines.push("", "## 4. \u9875\u9762\u53EF\u4EA4\u4E92\u5143\u7D20", "", "\u5199\u64CD\u4F5C\u6B65\u9AA4\u65F6\u4ECE\u8FD9\u91CC\u53D6\u9009\u62E9\u5668\u3002");
+      for (const p of pages) {
+        const els = pageEls && pageEls[p] || [];
+        lines.push("", `**${p}**${els.length ? "" : "\uFF08\u672A\u80FD\u8BFB\u53D6\uFF09"}`, els.length ? "| \u6807\u7B7E | \u9009\u62E9\u5668 | \u6587\u672C |" : "", els.length ? "|---|---|---|" : "");
+        for (const e of els.slice(0, 40)) lines.push(`| ${cell(e.tag, 20)} | ${cell(e.selector, 60)} | ${cell(e.text, 40)} |`);
+        if (els.length > 40) lines.push(`| \u2026 | \u5176\u4F59 ${els.length - 40} \u4E2A\u89C1 wxmp_inspect_page | |`);
+      }
+      lines.push(
+        "",
+        "## 5. \u5BA1\u6838\u8981\u70B9",
+        "",
+        "- \u5355\u5143\u6D4B\u8BD5\u8F6C\u6362\u6765\u7684\u7528\u4F8B\u662F\u5426\u5BF9\u5E94\u5230\u4E86\u6B63\u786E\u7684\u9875\u9762\uFF0C\u5BF9\u5E94\u4E0D\u4E0A\u7684\u8981\u6307\u5B9A\u9875\u9762\u6216\u5220\u9664\u3002",
+        "- \u6BCF\u6761\u7528\u4F8B\u7684\u9884\u671F\u7ED3\u679C\u8981\u5199\u6210\u80FD\u843D\u5230\u9875\u9762\u4E0A\u7684\u65AD\u8A00\uFF08\u6E32\u67D3\u51FA\u7684\u6587\u672C\u3001\u9875\u9762\u8DEF\u5F84\u3001\u5143\u7D20\u662F\u5426\u5B58\u5728\uFF09\u3002\u65AD\u8A00\u8BFB\u4E0D\u5230\u9875\u9762\u5B9E\u4F8B\u4E0A\u7684\u4E1A\u52A1\u5B57\u6BB5\u3002",
+        "- \u4F9D\u8D56\u63A5\u53E3\u7684\u9875\u9762\uFF0C\u5148\u5728\u7528\u4F8B\u7684 `given` \u91CC\u7528 `mock` \u6B65\u9AA4\u66FF\u6362 `request` \u7B49\u63A5\u53E3\u3002",
+        "- \u4FEE\u6539\u540E\u628A\u6587\u6863\u672B\u5C3E JSON \u91CC\u7684\u7528\u4F8B\u89C6\u4E3A\u6700\u7EC8\u7248\u672C\uFF1B`when` \u548C `then` \u90FD\u4E3A\u7A7A\u7684\u7528\u4F8B\u6267\u884C\u65F6\u4F1A\u88AB\u8DF3\u8FC7\u3002",
+        "",
+        "## 6. \u53EF\u6267\u884C\u7528\u4F8B\uFF08JSON\uFF09",
+        "",
+        "```json",
+        JSON.stringify({ name: `\u884C\u4E3A\u6D4B\u8BD5 \xB7 ${path.basename(project)}`, given: [], cases }, null, 2),
+        "```",
+        ""
+      );
+      return lines.join("\n");
+    }
+    function pageOfTest(test, pages) {
+      const rel = test.rel || path.relative("/", test.file);
+      for (const p of pages) if (rel.includes(p)) return p;
+      const key = (p) => p.split("/").filter(Boolean).slice(-1)[0];
+      for (const p of pages) if (key(p) !== "index" && test.fullTitle.toLowerCase().includes(key(p).toLowerCase())) return p;
+      return null;
+    }
+    function buildCases({ tests, pages, isTab }) {
+      const nav = (p) => [{ action: "navigate", method: isTab && isTab(p) ? "switchTab" : "reLaunch", url: "/" + p }];
+      const base = pages.map((p) => ({ title: `\u3010\u57FA\u7EBF\u3011\u6253\u5F00\u9875\u9762 ${p} \u4E0D\u62A5\u5F02\u5E38`, page: p, given: nav(p), when: [{ action: "wait", ms: 800 }], then: [{ action: "assertPage", path: p }] }));
+      const converted = tests.cases.filter((c) => !c.skipped && !c.todo).map((c) => {
+        const page = pageOfTest({ ...c, rel: path.relative("/", c.file) }, pages);
+        return { title: `\u3010\u5355\u5143\u6D4B\u8BD5\u8F6C\u6362\u3011${c.fullTitle}`, page, source: { file: c.file, line: c.line }, given: page ? nav(page) : [], when: [], then: [] };
+      });
+      return [...base, ...converted];
+    }
+    var isDraft = (c) => !(c.when && c.when.length) && !(c.then && c.then.length);
+    function parsePlan(file) {
+      let text;
+      try {
+        text = fs.readFileSync(file, "utf8");
+      } catch (e) {
+        throw new Error(`\u8BFB\u4E0D\u5230\u65B9\u6848\u6587\u6863 ${file}\uFF1A${e.message}`);
+      }
+      const m = BLOCK_RE.exec(text);
+      if (!m) throw new Error(`\u65B9\u6848\u6587\u6863 ${file} \u91CC\u6CA1\u6709 \`\`\`json \u4EE3\u7801\u5757\uFF0C\u65E0\u6CD5\u53D6\u5F97\u53EF\u6267\u884C\u7528\u4F8B\u3002\u8BF7\u7528 wxmp_plan_behavior \u91CD\u65B0\u751F\u6210`);
+      let plan;
+      try {
+        plan = JSON.parse(m[1]);
+      } catch (e) {
+        throw new Error(`\u65B9\u6848\u6587\u6863 ${file} \u91CC\u7684\u7528\u4F8B JSON \u4E0D\u662F\u5408\u6CD5 JSON\uFF1A${e.message}`);
+      }
+      return plan;
+    }
+    module2.exports = { scanUnitTests, buildPlanMd, buildCases, isDraft, parsePlan };
+  }
+});
+
+// lib/design.js
+var require_design = __commonJS({
+  "lib/design.js"(exports2, module2) {
+    var fs = require("fs");
+    var path = require("path");
+    var http = require("http");
+    var https = require("https");
+    var { PNG } = require_png();
+    var { Cdp, getJson, safeDecode, isRenderTarget } = require_cdp();
+    var NO_DESIGN = "\u7F3A\u5C11 design\uFF1A\u8BBE\u8BA1\u56FE\u8FD8\u539F\u5EA6\u6D4B\u8BD5\u5FC5\u987B\u5148\u5411\u7528\u6237\u63D0\u4F9B\u8BBE\u8BA1\u7A3F\u6765\u6E90\uFF08.pen \u6587\u4EF6\u3001\u8BBE\u8BA1\u56FE PNG \u6216\u53EF\u76F4\u63A5\u4E0B\u8F7D\u7684\u56FE\u7247\u5730\u5740\uFF09\uFF0C\u62FF\u5230\u540E\u518D\u8C03\u7528\u672C\u5DE5\u5177";
+    var NO_DEBUG = "\u91CF\u53D6\u9875\u9762\u5143\u7D20\u9700\u8981\u5F00\u53D1\u8005\u5DE5\u5177\u4EE5\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3\uFF08\u9ED8\u8BA4 9222\uFF09\u542F\u52A8\uFF1A\u8BF7\u7528\u300C\u8BBE\u7F6E \u2192 \u5B89\u5168\u8BBE\u7F6E\u300D\u5F00\u542F\u670D\u52A1\u7AEF\u53E3\uFF0C\u5E76\u5728\u542F\u52A8\u53C2\u6570\u91CC\u52A0 --remote-debugging-port=9222 \u540E\u91CD\u5F00\u5F00\u53D1\u8005\u5DE5\u5177";
+    function download(url, depth = 0) {
+      return new Promise((res, rej) => {
+        const mod = /^https:/i.test(url) ? https : http;
+        const req = mod.get(url, (r) => {
+          if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && depth < 3) {
+            r.resume();
+            res(download(new URL(r.headers.location, url).href, depth + 1));
+            return;
+          }
+          if (r.statusCode !== 200) {
+            r.resume();
+            rej(new Error(`\u4E0B\u8F7D\u8BBE\u8BA1\u56FE\u5931\u8D25\uFF1AHTTP ${r.statusCode}`));
+            return;
+          }
+          const chunks = [];
+          let size = 0;
+          r.on("data", (d) => {
+            size += d.length;
+            if (size > 20 * 1024 * 1024) req.destroy(new Error("\u8BBE\u8BA1\u56FE\u8D85\u8FC7 20MB"));
+            else chunks.push(d);
+          });
+          r.on("end", () => res(Buffer.concat(chunks)));
+          r.on("error", rej);
+        });
+        req.on("error", (e) => rej(new Error(`\u4E0B\u8F7D\u8BBE\u8BA1\u56FE\u5931\u8D25\uFF1A${e.message}`)));
+        req.setTimeout(15e3, () => req.destroy(new Error("\u4E0B\u8F7D\u8BBE\u8BA1\u56FE\u8D85\u65F6")));
+      });
+    }
+    function parsePen(text, frame) {
+      let root;
+      try {
+        root = JSON.parse(text);
+      } catch (e) {
+        throw new Error(`\u8BBE\u8BA1\u6587\u4EF6\u4E0D\u662F\u5408\u6CD5\u7684 JSON\uFF08.pen \u6587\u4EF6\u5E94\u4E3A JSON\uFF09\uFF1A${e.message}`);
+      }
+      const tops = root.children || [];
+      if (!tops.length) throw new Error("\u8BBE\u8BA1\u6587\u4EF6\u91CC\u6CA1\u6709\u56FE\u5C42\uFF08children \u4E3A\u7A7A\uFF09");
+      const find = (list) => {
+        for (const n of list) {
+          if (frame && (n.id === frame || n.name === frame)) return n;
+          const hit = find(n.children || []);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const node = frame && find(tops) || tops.find((n) => typeof n.width === "number" && typeof n.height === "number" && (n.children || []).length) || tops[0];
+      if (typeof node.width !== "number" || typeof node.height !== "number") throw new Error(`\u8BBE\u8BA1\u7A3F\u6839\u56FE\u5C42\u300C${node.name || node.id}\u300D\u6CA1\u6709\u56FA\u5B9A\u7684\u5BBD\u9AD8\uFF0C\u65E0\u6CD5\u786E\u5B9A\u753B\u5E03\u5C3A\u5BF8`);
+      return { frame: { id: node.id, name: node.name || "", width: node.width, height: node.height }, layers: flatten(node, 0, 0).slice(1) };
+    }
+    function flatten(n, ax, ay) {
+      const x = ax + (typeof n.x === "number" ? n.x : 0);
+      const y = ay + (typeof n.y === "number" ? n.y : 0);
+      const out = [{
+        id: n.id,
+        name: n.name || "",
+        type: n.type || null,
+        x,
+        y,
+        w: typeof n.width === "number" ? n.width : null,
+        h: typeof n.height === "number" ? n.height : null,
+        text: typeof n.content === "string" ? n.content : null,
+        fill: typeof n.fill === "string" ? n.fill : null,
+        fontSize: typeof n.fontSize === "number" ? n.fontSize : null,
+        hasChildren: !!(n.children && n.children.length)
+      }];
+      for (const c of n.children || []) out.push(...flatten(c, x, y));
+      return out;
+    }
+    async function loadDesign(design) {
+      const s = String(design || "").trim();
+      if (/^https?:\/\//i.test(s)) {
+        const buf = await download(s);
+        if (buf.toString("utf8", 0, 1) === "{") return { kind: "pen", source: s, ...parsePen(buf.toString("utf8"), null) };
+        return { kind: "image", source: s, image: buf };
+      }
+      if (!path.isAbsolute(s)) throw new Error("design \u8BF7\u4F20\u8BBE\u8BA1\u7A3F\u7684\u7EDD\u5BF9\u8DEF\u5F84\uFF0C\u6216\u53EF\u76F4\u63A5\u4E0B\u8F7D\u7684\u56FE\u7247\u5730\u5740");
+      if (!fs.existsSync(s)) throw new Error(`\u627E\u4E0D\u5230\u8BBE\u8BA1\u6587\u4EF6 ${s}`);
+      if (/\.pen$/i.test(s)) return { kind: "pen", source: s, ...parsePen(fs.readFileSync(s, "utf8"), null) };
+      if (!/\.png$/i.test(s)) throw new Error("design \u53EA\u652F\u6301 .pen \u6587\u4EF6\u6216 PNG \u56FE\u7247\uFF08\u5176\u5B83\u683C\u5F0F\u6216\u5728\u7EBF\u8BBE\u8BA1\u8BF7\u5148\u5BFC\u51FA\u4E3A PNG\uFF09");
+      return { kind: "image", source: s, image: fs.readFileSync(s) };
+    }
+    var MEASURE = `function (selectors) {
+  var norm = function (s) { return String(s == null ? '' : s).replace(/\\s+/g, ' ').trim() }
+  var box = function (el) { var r = el.getBoundingClientRect(), cs = getComputedStyle(el); return { rect: { x: r.left, y: r.top, w: r.width, h: r.height }, color: cs.color, fontSize: cs.fontSize, backgroundColor: cs.backgroundColor } }
+  var out = { innerWidth: window.innerWidth, innerHeight: window.innerHeight, items: [], texts: [] }
+  var seen = []
+  for (var i = 0; i < selectors.length; i++) {
+    var sel = selectors[i]
+    var els = []
+    if (sel) { try { els = Array.prototype.slice.call(document.querySelectorAll(sel)) } catch (e) { els = [] } }
+    for (var j = 0; j < els.length; j++) {
+      out.items.push(Object.assign({ selector: sel, text: norm(els[j].innerText).slice(0, 200) }, box(els[j])))
+      seen.push(els[j])
+    }
+  }
+  var all = Array.prototype.slice.call(document.querySelectorAll('view, text, button, label, navigator'))
+  for (var k = 0; k < all.length; k++) {
+    var el = all[k]
+    var own = Array.prototype.some.call(el.childNodes, function (n) { return n.nodeType === 3 && norm(n.nodeValue) })
+    if (own) out.texts.push(Object.assign({ text: norm(el.innerText).slice(0, 200) }, box(el)))
+  }
+  return out
+}`;
+    async function measure({ port, ideProject, pagePath, selectors }) {
+      let list;
+      try {
+        list = await getJson(`http://127.0.0.1:${port}/json/list`, 4e3);
+      } catch (e) {
+        throw new Error(`${NO_DEBUG}\uFF08${e.message}\uFF09`);
+      }
+      if (!Array.isArray(list)) list = [];
+      const cdp = new Cdp();
+      await cdp.connect({ port });
+      try {
+        let urls = null;
+        const proj = list.find((t) => t.type === "page" && /electron-project\.html/.test(safeDecode(t.url)) && safeDecode(t.url).includes(ideProject || ""));
+        if (proj && ideProject) {
+          try {
+            const sid2 = await cdp.attach(proj.id);
+            urls = await cdp.evaluate(sid2, `Array.prototype.map.call(document.querySelectorAll('webview'), function (w) { return w.getAttribute('src') || w.src || '' })`);
+          } catch (e) {
+          }
+        }
+        const cand = list.filter((t) => isRenderTarget(t, pagePath));
+        let target = null;
+        if (urls && urls.length) target = cand.find((t) => urls.includes(t.url)) || null;
+        if (!target && cand.length) target = cand[cand.length - 1];
+        if (!target) throw new Error(`\u6CA1\u6709\u627E\u5230\u9875\u9762 ${pagePath} \u7684\u6E32\u67D3\u5C42\u3002\u8BF7\u786E\u8BA4\u5C0F\u7A0B\u5E8F\u505C\u7559\u5728\u8BE5\u9875\u9762\uFF0C\u4E14\u5F00\u53D1\u8005\u5DE5\u5177\u4EE5\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3\u542F\u52A8`);
+        const sid = await cdp.attach(target.id);
+        return await cdp.evaluate(sid, `(${MEASURE})(${JSON.stringify(selectors)})`);
+      } finally {
+        cdp.close();
+      }
+    }
+    var round = (v) => Math.round(v * 10) / 10;
+    var normText = (s) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+    var median = (arr) => {
+      const s = [...arr].sort((a, b) => a - b);
+      const m = s.length >> 1;
+      return s.length ? round((s[m - (s.length % 2 ? 0 : 1)] + s[m]) / 2) : 0;
+    };
+    function compareGeometry(layers, match, { tolerance = 2 } = {}) {
+      const T = tolerance;
+      const rows = [];
+      const unmatched = [];
+      for (const l of layers) {
+        const rt = match(l);
+        if (!rt || typeof rt.x !== "number") {
+          unmatched.push(l.name || l.id);
+          continue;
+        }
+        const dw = l.w != null && rt.w != null ? round(rt.w - l.w) : null;
+        const dh = l.h != null && rt.h != null ? round(rt.h - l.h) : null;
+        rows.push({ layer: l.name || l.id, design: { x: round(l.x), y: round(l.y), w: l.w, h: l.h }, runtime: { x: round(rt.x), y: round(rt.y), w: rt.w, h: rt.h }, dx: round(rt.x - l.x), dy: round(rt.y - l.y), dw, dh });
+      }
+      let globalOffset = null;
+      if (rows.length >= 2) {
+        const mx = median(rows.map((r) => r.dx)), my = median(rows.map((r) => r.dy));
+        const same = rows.filter((r) => Math.abs(r.dx - mx) <= Math.max(T, 1) && Math.abs(r.dy - my) <= Math.max(T, 1)).length;
+        if ((Math.abs(mx) > T || Math.abs(my) > T) && same >= rows.length * 0.8) globalOffset = { x: mx, y: my };
+      }
+      for (const r of rows) {
+        const x = r.dx - (globalOffset ? globalOffset.x : 0), y = r.dy - (globalOffset ? globalOffset.y : 0);
+        const sizeOk = (d, size) => d == null || Math.abs(d) <= Math.max(T, (size || 0) * 0.05);
+        r.ok = Math.abs(x) <= T && Math.abs(y) <= T && sizeOk(r.dw, r.design.w) && sizeOk(r.dh, r.design.h);
+      }
+      return { rows, unmatched, globalOffset };
+    }
+    var hexRgb = (hex) => {
+      const m = /^#([0-9a-f]{3,8})$/i.exec(String(hex || "").trim());
+      if (!m) return null;
+      let h = m[1];
+      if (h.length === 3 || h.length === 4) h = h.split("").map((c) => c + c).join("");
+      if (h.length === 8 && parseInt(h.slice(6, 8), 16) < 255) return null;
+      if (h.length !== 6 && h.length !== 8) return null;
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    };
+    var cssRgb = (s) => {
+      const m = /^rgba?\(([^)]+)\)$/i.exec(String(s || "").trim());
+      return m ? m[1].split(/[\s,\/]+/).filter(Boolean).slice(0, 3).map(Number) : null;
+    };
+    var colorEq = (a, b) => {
+      const x = hexRgb(a), y = cssRgb(b);
+      return x && y && x.every((v, i) => v === y[i]);
+    };
+    function compareLayers(des, rt, { offsetX, offsetY, tolerance }) {
+      const scale = rt.innerWidth && des.frame.width ? rt.innerWidth / des.frame.width : 1;
+      const toDesign = (r) => ({ x: (r.x + offsetX) / scale, y: (r.y + offsetY) / scale, w: r.w / scale, h: r.h / scale });
+      const used = /* @__PURE__ */ new Set();
+      const extras = [];
+      const selectorOf = (l) => l.name && /^[.#][\w-]+$/.test(l.name) ? l.name : null;
+      const match = (l) => {
+        let hit = null;
+        const sel = selectorOf(l);
+        if (sel) {
+          const list = rt.items.filter((it) => it.selector === sel);
+          hit = list.find((it) => !used.has(it)) || null;
+        }
+        if (!hit && l.text != null) {
+          const t = normText(l.text);
+          const list = rt.texts.filter((it) => it.text === t);
+          hit = list.find((it) => !used.has(it)) || null;
+        }
+        if (!hit) return null;
+        used.add(hit);
+        extras.push({ text: l.text != null ? normText(l.text) : null, actualText: hit.text, color: l.fill, actualColor: l.text != null ? hit.color : hit.backgroundColor, fontSize: l.fontSize, actualFontSize: hit.fontSize, by: sel && hit.selector === sel ? "selector" : "text", selector: hit.selector || null });
+        return toDesign(hit.rect);
+      };
+      const layers = des.layers.filter((l) => (l.name || l.id) && (l.w != null || l.h != null || l.text != null));
+      const res = compareGeometry(layers, match, { tolerance });
+      let styleTotal = 0, stylePassed = 0, textTotal = 0, textPassed = 0;
+      res.rows.forEach((r, i) => {
+        const x = extras[i] || {};
+        if (x.text != null) {
+          const t = x.text === normText(x.actualText);
+          textTotal++;
+          if (t) textPassed++;
+          r.text = { expected: x.text, actual: x.actualText, ok: t };
+        }
+        const styles = {};
+        if (x.color != null) {
+          const ok = colorEq(x.color, x.actualColor);
+          styles.color = { expected: x.color, actual: x.actualColor, ok };
+        }
+        if (x.fontSize != null && x.actualFontSize) {
+          const px = parseFloat(x.actualFontSize);
+          styles.fontSize = { expected: x.fontSize, actual: x.actualFontSize, ok: Math.abs(px - x.fontSize) <= 0.5 };
+        }
+        if (Object.keys(styles).length) {
+          r.style = styles;
+          for (const v of Object.values(styles)) {
+            styleTotal++;
+            if (v.ok) stylePassed++;
+          }
+        }
+      });
+      const pct = (p, t) => t ? Math.round(p / t * 100) : null;
+      return {
+        scale,
+        rows: res.rows,
+        unmatched: res.unmatched,
+        globalOffset: res.globalOffset,
+        summary: {
+          compared: res.rows.length,
+          passed: res.rows.filter((r) => r.ok).length,
+          unmatched: res.unmatched.length,
+          textRate: pct(textPassed, textTotal),
+          styleRate: pct(stylePassed, styleTotal)
+        }
+      };
+    }
+    function imageDiff(image, shotBuf, skipTop = 0) {
+      const shot = PNG.sync.read(shotBuf);
+      let img = PNG.sync.read(image);
+      const k = shot.width / img.width;
+      if (k !== 1) {
+        const out2 = new PNG({ width: shot.width, height: Math.max(1, Math.round(img.height * k)) });
+        for (let y = 0; y < out2.height; y++) {
+          const sy = Math.min(img.height - 1, Math.floor(y / k));
+          for (let x = 0; x < out2.width; x++) {
+            const sx = Math.min(img.width - 1, Math.floor(x / k));
+            const si = (sy * img.width + sx) * 4, di = (y * out2.width + x) * 4;
+            for (let c = 0; c < 4; c++) out2.data[di + c] = img.data[si + c];
+          }
+        }
+        img = out2;
+      }
+      const w = Math.min(shot.width, img.width), h = Math.min(shot.height, img.height) - skipTop;
+      if (w < 2 || h < 2) return { error: "\u8BBE\u8BA1\u56FE\u4E0E\u622A\u56FE\u5C3A\u5BF8\u65E0\u6CD5\u5BF9\u9F50" };
+      let changed = 0, minX = w, minY = h, maxX = -1, maxY = -1;
+      const out = new PNG({ width: w, height: h });
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const si = ((y + skipTop) * shot.width + x) * 4, ii = (y + skipTop) * img.width * 4 + x * 4, di = (y * w + x) * 4;
+          const delta = Math.max(Math.abs(shot.data[si] - img.data[ii]), Math.abs(shot.data[si + 1] - img.data[ii + 1]), Math.abs(shot.data[si + 2] - img.data[ii + 2]));
+          const hit = delta > 24;
+          if (hit) {
+            changed++;
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+            out.data[di] = 255;
+            out.data[di + 1] = 64;
+            out.data[di + 2] = 64;
+            out.data[di + 3] = 255;
+          } else {
+            const g = Math.round((shot.data[si] + shot.data[si + 1] + shot.data[si + 2]) / 3);
+            out.data[di] = g;
+            out.data[di + 1] = g;
+            out.data[di + 2] = g;
+            out.data[di + 3] = 128;
+          }
+        }
+      }
+      return { diffRatio: Math.round(changed / (w * h) * 1e4) / 1e4, changedPixels: changed, compared: { width: w, height: h }, boundingBox: changed ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 } : null, diffBuffer: PNG.sync.write(out) };
+    }
+    module2.exports = { NO_DESIGN, NO_DEBUG, loadDesign, measure, compareLayers, imageDiff };
   }
 });
 
@@ -74683,14 +75600,18 @@ var require_server3 = __commonJS({
     var { McpServer } = require_mcp();
     var { StdioServerTransport } = require_stdio2();
     var { z } = require_zod();
-    var { Automator, norm, trim } = require_automator();
+    var { Automator, norm, trim, sleep } = require_automator();
     var { SourceMapper } = require_sourcemap();
     var { runSteps, validateSteps, coverage, visit, flushHooks } = require_steps();
     var { writeReport } = require_report();
     var { LongShot } = require_longshot();
     var { JsCoverage, debugVersion, NO_DEBUG_PORT } = require_jscov();
+    var { NetworkEmulator } = require_network();
+    var { loadScenario, compile } = require_scenario();
+    var behavior = require_behavior();
+    var design = require_design();
     var SERVER_NAME = "wechat-miniprogram-autotest-mcp-server";
-    var SERVER_VERSION = "0.4.0";
+    var SERVER_VERSION = "0.6.0";
     var CLI = process.env.WECHAT_DEVTOOLS_CLI || "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
     var DEFAULT_PORT = 9420;
     var DEFAULT_DEBUG_PORT = 9222;
@@ -74725,6 +75646,7 @@ var require_server3 = __commonJS({
     }
     var LIMIT = 25e3;
     var MAX_STEPS = 200;
+    var MAX_RERUN = 10;
     var MAX_RECORDS = 2e3;
     var TRUNC_NOTE = "\u8F93\u51FA\u8D85\u8FC7 25000 \u5B57\u7B26\u4E0A\u9650\uFF0C\u5DF2\u7CBE\u7B80\uFF08\u53BB\u6389\u660E\u7EC6\u5B57\u6BB5\uFF0C\u53EA\u4FDD\u7559\u90E8\u5206\u6761\u76EE\uFF09\u3002\u9700\u8981\u5B8C\u6574\u5185\u5BB9\u8BF7\u7F29\u5C0F\u8303\u56F4\uFF08\u5206\u9875\u3001\u62C6\u5C0F\u6279\u6B21\uFF09\uFF0C\u6216\u7528 wxmp_generate_report \u751F\u6210\u62A5\u544A\u540E\u67E5\u770B\u6587\u4EF6\u3002";
     var readJson = (f) => {
@@ -74808,7 +75730,7 @@ ${out}`));
       state.logs = [];
     }
     function ctxOf() {
-      return { artifactsDir: ARTIFACTS_DIR, shotsDir: path.join(ARTIFACTS_DIR, "shots"), auto: S.auto, mapper: S.mapper, appPages: S.pages, runSeq: ++state.seq, jsCoverage: !!S.jsCoverage, ...state.cov };
+      return { artifactsDir: ARTIFACTS_DIR, shotsDir: path.join(ARTIFACTS_DIR, "shots"), auto: S.auto, mapper: S.mapper, appPages: S.pages, runSeq: ++state.seq, jsCoverage: !!S.jsCoverage, net: S.net, ...state.cov };
     }
     async function absorbLogs() {
       await flushHooks(S.auto);
@@ -74870,6 +75792,10 @@ ${out}`));
       } catch (e) {
       }
       if (prev.jsCoverage) prev.jsCoverage.close();
+      if (prev.net) {
+        await prev.net.restore().catch(() => null);
+        prev.net.close();
+      }
       S = null;
       await closeProject(prev.ideProject, prev.port);
     }
@@ -74952,6 +75878,11 @@ ${out}`));
 - switch {selector}  \u4EC5 switch
 - trigger {selector, type?: change, detail?}  picker/radio-group/checkbox-group \u7B49
 - slide {selector, value}  \u4EC5 slider
+- \u4EE5\u4E0A\u4E94\u4E2A\u53CA longpress / swipe / waitFor / assertText \u53EF\u5E26 text?\uFF08\u6587\u672C\u5305\u542B\uFF09\u4E0E index?\uFF08\u4ECE 0 \u8D77\uFF09\u7F29\u5C0F\u8303\u56F4\uFF1Aselector \u547D\u4E2D\u591A\u4E2A\u65F6\u5148\u6309 text \u8FC7\u6EE4\u518D\u53D6\u7B2C index \u4E2A
+- longpress {selector, duration?: 700}  \u957F\u6309\uFF08\u89E6\u53D1 longpress \u4E8B\u4EF6\uFF09
+- swipe {selector, direction?: up|down|left|right, distance?: 80, duration?: 300}  \u4ECE\u5143\u7D20\u4E2D\u5FC3\u6ED1\u52A8\uFF08\u6D3E\u53D1 touchstart/touchmove/touchend\uFF09
+- scroll {selector?, x?: 0, y?: 0}  \u6EDA\u52A8\u3002\u4E0D\u5E26 selector \u662F\u9875\u9762\u7EA7\u6EDA\u52A8\uFF1B\u5E26 selector \u6EDA\u52A8\u8BE5 scroll-view \u5185\u90E8\uFF08\u4F9D\u8D56\u5F00\u53D1\u8005\u5DE5\u5177\u4EE5 --remote-debugging-port \u542F\u52A8\uFF09
+- network {mode: online|offline|throttle|block, latencyMs?, downloadKbps?, uploadKbps?, block?}  \u7F51\u7EDC\u6A21\u62DF\uFF08\u771F\u5B9E\u751F\u6548\u4E8E wx.request \u7B49\u7F51\u7EDC\u8BF7\u6C42\uFF09\u3002throttle \u81F3\u5C11\u7ED9 latencyMs/downloadKbps/uploadKbps \u4E4B\u4E00\uFF1Bblock \u5FC5\u987B\u7ED9 block\uFF08URL \u901A\u914D\u7B26\u6570\u7EC4\uFF09\u3002\u4F9D\u8D56 --remote-debugging-port\uFF1B\u7528\u5B8C\u5207\u56DE online
 - back / wait {ms\u226430000} / waitFor {selector, timeout?: 8000, gone?: true}\uFF08\u63A5\u53E3\u8FD4\u56DE\u540E\u624D\u6E32\u67D3\u7684\u8282\u70B9\u5FC5\u52A0\uFF09
 - assertText {selector, contains|equals|matches|missing|notEmpty \u4E94\u9009\u4E00}  \u65AD\u8A00\u6E32\u67D3\u6587\u672C\uFF08\u63A8\u8350\uFF09
 - assertExists {selector} / assertMissing {selector} / assertPage {path} / assertStorage {key, equals?}
@@ -74959,6 +75890,7 @@ ${out}`));
 - mock {method, result|reject|function \u4E09\u9009\u4E00, delay?} / restore {method} / restoreAll
 - callFunction {fn, args?}  \u5728\u5C0F\u7A0B\u5E8F\u91CC\u6267\u884C JS\u3002uni-app \u53EF\u7528 getCurrentPages().pop().$vm \u8BBF\u95EE\u9875\u9762\u5B9E\u4F8B
 - callWx {method, args?} / setStorage {key, value}
+- callVm {selector, method, args?}  \u8C03\u7528\u7EC4\u4EF6\u5B9E\u4F8B\u7684\u65B9\u6CD5\uFF08selector \u4E3A\u7EC4\u4EF6\u5728\u9875\u9762\u4E0A\u7684 class/id\uFF09\u3002\u4EC5 uni-app \u652F\u6301\uFF1BTaro \u53D6\u4E0D\u5230\u7EC4\u4EF6\u5B9E\u4F8B\uFF0C\u7528 callFunction \u4EE3\u66FF
 - screenshot {name?}
 \u53C2\u6570\u5199\u9519\uFF08\u672A\u77E5\u5B57\u6BB5\u3001\u7F3A\u5FC5\u586B\u3001\u7C7B\u578B\u4E0D\u5BF9\uFF09\u6574\u6279\u4E0D\u6267\u884C\u5E76\u9010\u6761\u62A5\u9519\u3002\u9009\u62E9\u5668\u53EA\u652F\u6301 #id\u3001.class\u3001\u6807\u7B7E\uFF1B[data-*] \u4E0E\u590D\u6742 xpath \u4E0D\u53EF\u7528\u3002
 \u4EFB\u4F55\u6B65\u9AA4\u51FA\u73B0\u672A\u9884\u671F\u7684\u9875\u9762\u5F02\u5E38\u90FD\u4F1A\u5224 FAIL\u3002
@@ -74991,6 +75923,11 @@ ${out}`));
       cancelled: B.optional(),
       timedOut: B.optional(),
       recovered: B.optional(),
+      passRate: N.optional(),
+      reruns: N.optional(),
+      failedRuns: z.array(N).optional(),
+      runs: z.array(z.object({ run: N, ok: B, failed: N, isolation: STR.optional() })).optional(),
+      setData: z.object({ calls: N, bytes: N, maxBytes: N, partial: B }).optional(),
       ...TAIL
     };
     var PageOut = { total: N, limit: N, offset: N, hasMore: B, nextOffset: N.nullable(), items: z.array(z.unknown()) };
@@ -75001,11 +75938,14 @@ ${out}`));
     }
     var cell = (v, n = 200) => trim(v === void 0 || v === null || v === "" ? "" : typeof v === "object" ? JSON.stringify(v) : String(v), n).replace(/\|/g, "\\|").replace(/\s+/g, " ");
     var covLine = (c) => c ? `\u8BBF\u95EE\u8986\u76D6\u7387\uFF1A\u9875\u9762 ${c.pages.visited}/${c.pages.defined} \xB7 \u5143\u7D20 ${c.elements.touched}/${c.elements.reachable}${c.elements.pct === null ? "" : `\uFF08${c.elements.pct}%\uFF0C\u4EC5\u7EDF\u8BA1\u5DF2\u8BBF\u95EE\u9875\u9762\u4E0A\u53EF\u5B9A\u4F4D\u7684\u5143\u7D20\uFF09`}` : "";
+    var fmtBytes = (n) => n >= 1024 ? (n / 1024).toFixed(1) + "KB" : n + "B";
     function mdRun(r) {
       const head = [`**${r.title}** \u2014 ${r.summary.steps} \u6B65 \xB7 \u901A\u8FC7 ${r.summary.passed} \xB7 \u5931\u8D25 ${r.summary.failed}`];
       if (r.cancelled) head.push("\u5DF2\u53D6\u6D88");
       if (r.timedOut) head.push("\u8D85\u51FA\u603B\u8D85\u65F6");
       if (r.recovered) head.push("\u6267\u884C\u4E2D\u91CD\u5F00\u8FC7\u9879\u76EE");
+      if (r.reruns) head.push(`\u91CD\u8DD1 ${r.reruns} \u6B21 \xB7 \u901A\u8FC7\u7387 ${Math.round(r.passRate * 100)}%${r.failedRuns && r.failedRuns.length ? ` \xB7 \u5931\u8D25\u4E8E\u7B2C ${r.failedRuns.join("\u3001")} \u6B21` : ""}${r.runs && r.runs.some((x) => x.isolation === "off") ? " \xB7 \u672A\u9694\u79BB" : ""}`);
+      if (r.setData) head.push(`setData ${r.setData.calls} \u6B21 / ${fmtBytes(r.setData.bytes)}${r.setData.partial ? "\uFF08\u9996\u9875\u6302\u8F7D\u524D\u7684\u672A\u8BA1\u5165\uFF09" : ""}`);
       const lines = [head.join(" \xB7 "), "", "| # | action | \u76EE\u6807 | \u72B6\u6001 | \u8BF4\u660E |", "|---|---|---|---|---|"];
       for (const s of r.steps) {
         const exc = (s.exceptions || []).map((e) => `${e.expected ? "(\u9884\u671F) " : ""}${e.message}${e.source ? ` @ ${e.source.file}:${e.source.line}` : ""}`).join("; ");
@@ -75050,6 +75990,8 @@ ${JSON.stringify(r.element, null, 1)}`;
       if (cov) lines.push(`- ${cov}`);
       if (s.jsCoverage) lines.push(mdJsCoverage(s.jsCoverage));
       if (s.jsCoverageError) lines.push(`- \u26A0 JS \u8986\u76D6\u7387\u7EDF\u8BA1\u5931\u8D25\uFF1A${s.jsCoverageError}`);
+      if (s.stability && s.stability.rerunCases) lines.push(`- \u91CD\u8DD1\u7A33\u5B9A\u6027\uFF1A${s.stability.rerunCases} \u4E2A\u7528\u4F8B \xB7 \u7A33\u5B9A ${s.stability.stable} \xB7 \u5076\u53D1\u5931\u8D25 ${s.stability.flaky} \xB7 \u7A33\u5B9A\u5931\u8D25 ${s.stability.alwaysFailed}`);
+      if (s.setData && s.setData.cases) lines.push(`- setData\uFF1A${s.setData.calls} \u6B21 / ${fmtBytes(s.setData.bytes)}\uFF0C\u5355\u6B21\u6700\u5927 ${fmtBytes(s.setData.maxBytes)}${s.setData.partial ? "\uFF08\u9996\u9875\u6302\u8F7D\u524D\u7684\u672A\u8BA1\u5165\uFF09" : ""}`);
       lines.push(`- \u7528\u4F8B\u4E0E\u5F02\u5E38\u8BB0\u5F55${r.recordsCleared ? "\u5DF2\u6E05\u7A7A" : "\u4ECD\u4FDD\u7559\uFF0C\u53EF\u7EE7\u7EED\u6267\u884C\u540E\u518D\u6B21\u751F\u6210"}`);
       if (r.note) lines.push("", `> ${r.note}`);
       return lines.join("\n");
@@ -75069,14 +76011,33 @@ ${JSON.stringify(r.element, null, 1)}`;
       if (js.rebuilds) lines.push("", `> \u6267\u884C\u4E2D\u903B\u8F91\u5C42\u91CD\u5EFA\u8FC7 ${js.rebuilds} \u6B21\uFF0C\u91CD\u5EFA\u524D\u7684\u6570\u636E\u5DF2\u5E76\u5165\uFF08\u53D6\u5E76\u96C6\uFF09`);
       return lines.join("\n");
     }
+    function stabilityOf(cases) {
+      const groups = /* @__PURE__ */ new Map();
+      for (const c of cases) if (c.group !== void 0) groups.set(c.group, [...groups.get(c.group) || [], c]);
+      const list = [...groups.values()].map((g) => ({
+        title: g[0].title,
+        reruns: g.length,
+        passRate: +(g.filter((c) => c.steps.every((s) => s.status === "PASS")).length / g.length).toFixed(2),
+        runs: g.map((c) => ({ run: c.rerun.n, ok: c.steps.every((s) => s.status === "PASS"), isolation: c.isolation || void 0, failedSteps: c.steps.filter((s) => s.status !== "PASS").map((s) => s.i) }))
+      }));
+      const all = cases.map((c) => c.setData).filter(Boolean);
+      return {
+        stability: { rerunCases: list.length, stable: list.filter((x) => x.passRate === 1).length, flaky: list.filter((x) => x.passRate > 0 && x.passRate < 1).length, alwaysFailed: list.filter((x) => x.passRate === 0).length, cases: list },
+        setData: { cases: all.length, calls: all.reduce((n, x) => n + x.calls, 0), bytes: all.reduce((n, x) => n + x.bytes, 0), maxBytes: all.reduce((n, x) => Math.max(n, x.maxBytes), 0), partial: all.some((x) => x.partial) }
+      };
+    }
     var covBrief = (c) => c ? { pages: { defined: c.pages.defined, visited: c.pages.visited }, elements: { reachable: c.elements.reachable, touched: c.elements.touched, pct: c.elements.pct }, note: c.note } : void 0;
     var jsBrief = (js) => js ? { ...js, files: js.files.slice(0, 15).map((f) => ({ file: f.file, lines: f.lines.pct + "%", branches: f.branches.pct + "%", functions: f.functions.pct + "%", uncoveredLines: f.uncoveredLines })) } : void 0;
-    var shrinkReport = (r) => ({ ...r, summary: { ...r.summary, coverage: covBrief(r.summary.coverage), jsCoverage: jsBrief(r.summary.jsCoverage) } });
+    var shrinkReport = (r) => ({ ...r, summary: { ...r.summary, coverage: covBrief(r.summary.coverage), jsCoverage: jsBrief(r.summary.jsCoverage), stability: r.summary.stability && { ...r.summary.stability, cases: r.summary.stability.cases.map((c) => ({ title: c.title, reruns: c.reruns, passRate: c.passRate })) } } });
     var shrinkRun = (r) => ({
       ok: r.ok,
       title: r.title,
       summary: r.summary,
       coverage: covBrief(r.coverage),
+      passRate: r.passRate,
+      reruns: r.reruns,
+      failedRuns: r.failedRuns,
+      runs: r.runs && r.runs.map((x) => ({ run: x.run, ok: x.ok, failed: x.failed })),
       steps: r.steps.map((s) => ({ i: s.i, action: s.action, target: s.target, status: s.status, message: s.message })),
       cancelled: r.cancelled,
       timedOut: r.timedOut,
@@ -75093,7 +76054,90 @@ ${JSON.stringify(r.element, null, 1)}`;
     var RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
     var RW = (o = {}) => ({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false, ...o });
     var stepErrMsg = (errs) => "\u6B65\u9AA4\u53C2\u6570\u6709\u8BEF\uFF0C\u672A\u6267\u884C\u4EFB\u4F55\u6B65\u9AA4\uFF1A\n" + errs.map((e) => "- " + e).join("\n");
-    async function runCase({ title, steps, input, stopOnFail, timeoutMs }, extra) {
+    async function isolate(isolation) {
+      if (Array.isArray(isolation)) {
+        await runSteps(S.auto, ctxOf(), isolation, {});
+        return "steps";
+      }
+      if (S.net && S.net.active) await S.net.restore();
+      await S.auto.restoreAll();
+      await S.auto.navigate("reLaunch", "/" + S.entry);
+      state.cov.lastPageId = null;
+      return "default";
+    }
+    var mapSteps = (list) => list.map((s) => ({
+      i: s.i,
+      action: s.action,
+      target: s.target,
+      status: s.status,
+      message: s.message,
+      hint: s.hint,
+      detail: s.detail,
+      screenshot: s.screenshot,
+      ms: s.ms,
+      exceptions: (s.exceptions || []).map(briefExc)
+    }));
+    var firstFail = (steps) => {
+      const f = steps.find((s) => s.status !== "PASS");
+      return f ? { i: f.i, action: f.action, target: f.target, status: f.status, message: f.message, hint: f.hint } : void 0;
+    };
+    var ScenarioOut = {
+      ok: B,
+      scenario: STR,
+      file: STR,
+      cases: z.array(z.object({ title: STR, ok: B, steps: N, passed: N, failed: N, passRate: N.optional(), reruns: N.optional(), failedRuns: z.array(N).optional(), firstFail: z.unknown().optional(), setData: z.unknown().optional() })),
+      summary: z.object({ cases: N, passed: N, failed: N, rerunCases: N }),
+      coverage: z.unknown(),
+      ...TAIL
+    };
+    var mdScenario = (r) => {
+      const s = r.summary;
+      const pct = (x) => x === void 0 ? "-" : Math.round(x * 100) + "%";
+      const lines = [`**\u573A\u666F${r.scenario ? `\u300C${r.scenario}\u300D` : ""}**\uFF1A${s.cases} \u4E2A\u7528\u4F8B \xB7 \u901A\u8FC7 ${s.passed} \xB7 \u5931\u8D25 ${s.failed}${s.rerunCases ? ` \xB7 \u5176\u4E2D\u91CD\u8DD1\u68C0\u67E5 ${s.rerunCases} \u4E2A` : ""}`, "", "| \u7528\u4F8B | \u7ED3\u679C | \u6B65\u9AA4 | \u901A\u8FC7\u7387 | setData \u6B21\u6570 | \u9996\u4E2A\u5931\u8D25 |", "|---|---|---|---|---|---|"];
+      for (const c of r.cases) {
+        const f = c.firstFail;
+        lines.push(`| ${c.title} | ${c.ok ? "PASS" : "FAIL"} | ${c.passed}/${c.steps} | ${c.reruns ? pct(c.passRate) + `\uFF08${c.reruns} \u6B21\uFF09` : "-"} | ${c.setData ? c.setData.calls : "-"} | ${f ? `${f.i}. ${f.action} ${f.target}\uFF1A${f.message}` : ""} |`);
+      }
+      return lines.join("\n");
+    };
+    var shrinkScenario = (r) => ({ ...r, cases: r.cases.map((c) => ({ title: c.title, ok: c.ok, steps: c.steps, failed: c.failed, passRate: c.passRate, reruns: c.reruns, firstFail: c.firstFail ? { i: c.firstFail.i, action: c.firstFail.action, message: c.firstFail.message } : void 0 })) });
+    var stamp = () => (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    var PNG_WIDTH = (buf) => buf.length > 20 && buf.readUInt32BE(0) === 2303741511 ? buf.readUInt32BE(16) : 0;
+    function navOffsetY(mpRoot, pagePath) {
+      const app = readJson(path.join(mpRoot, "app.json")) || {};
+      const pg = readJson(path.join(mpRoot, pagePath + ".json")) || {};
+      if ((pg.navigationStyle || app.window && app.window.navigationStyle) === "custom") return 0;
+      let sb = 0;
+      try {
+        let r = S.auto.callFunction("function () { var w = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync(); return JSON.stringify({ statusBarHeight: w.statusBarHeight }) }");
+        for (let i = 0; i < 2 && typeof r === "string"; i++) r = JSON.parse(r);
+        sb = r && r.statusBarHeight || 0;
+      } catch (e) {
+      }
+      return (sb || 47) + 44;
+    }
+    var mdDesign = (r) => {
+      if (!r.summary) {
+        const im = r.image || {};
+        return [`**\u8BBE\u8BA1\u56FE\u6BD4\u5BF9\uFF08\u56FE\u7247\uFF0C\u4EC5\u4F9B\u53C2\u8003\uFF09** ${r.design.source}`, "", `- \u9875\u9762\uFF1A${r.page}`, `- \u50CF\u7D20\u5DEE\u5F02\uFF1A${im.diffRatio != null ? (im.diffRatio * 100).toFixed(2) + "%\uFF08" + im.changedPixels + " \u50CF\u7D20\uFF09" : im.error || "\u672A\u6BD4\u8F83"}${im.boundingBox ? `\uFF0C\u5DEE\u5F02\u533A\u57DF x=${im.boundingBox.x} y=${im.boundingBox.y} \u5BBD${im.boundingBox.width} \u9AD8${im.boundingBox.height}` : ""}`, im.diffFile ? `- \u5DEE\u5F02\u56FE\uFF1A${im.diffFile}` : "", "", `> ${r.note || ""}`].filter((l) => l !== "").join("\n");
+      }
+      const s = r.summary;
+      const lines = [`**\u8BBE\u8BA1\u56FE\u6BD4\u5BF9** ${r.design.frame ? `\u300C${r.design.frame.name}\u300D${r.design.frame.width}\xD7${r.design.frame.height} \xB7 ` : ""}${r.ok ? "\u901A\u8FC7" : "\u5B58\u5728\u5DEE\u5F02"}`, "", `- \u9875\u9762\uFF1A${r.page} \xB7 \u7F29\u653E ${r.scale.toFixed(2)} \xB7 \u7EB5\u5411\u504F\u79FB ${r.offsetY}`, `- \u8FD8\u539F\u5EA6\u8BC4\u5206 **${s.score}**/100\uFF1A\u4F4D\u7F6E\u4E0E\u5C3A\u5BF8 ${s.compared ? s.passed + "/" + s.compared : "0/0"} \u901A\u8FC7 \xB7 \u6587\u672C ${s.textRate == null ? "-" : s.textRate + "%"} \xB7 \u5B57\u4F53\u989C\u8272\u4E0E\u5B57\u53F7 ${s.styleRate == null ? "-" : s.styleRate + "%"} \xB7 \u672A\u5BF9\u5E94\u56FE\u5C42 ${s.unmatched} \u4E2A`];
+      if (r.globalOffset) lines.push(`- \u591A\u6570\u56FE\u5C42\u6574\u4F53\u504F\u79FB x=${r.globalOffset.x} y=${r.globalOffset.y}\uFF08\u5DF2\u5355\u72EC\u5254\u9664\uFF0C\u4E0D\u8BA1\u5165\u5931\u8D25\uFF09`);
+      if (r.unmatched.length) lines.push(`- \u672A\u5BF9\u5E94\u7684\u56FE\u5C42\uFF1A${r.unmatched.slice(0, 30).join("\u3001")}${r.unmatched.length > 30 ? " \u7B49" : ""}`);
+      lines.push("", "| \u56FE\u5C42 | \u8BBE\u8BA1\u4F4D\u7F6E | \u5B9E\u9645\u4F4D\u7F6E | \u504F\u5DEE | \u5C3A\u5BF8\u504F\u5DEE | \u6587\u672C | \u7ED3\u679C |", "|---|---|---|---|---|---|---|");
+      for (const x of r.rows.slice(0, 40)) {
+        const d = x.design, rt = x.runtime;
+        const size = [x.dw == null ? null : "\u5BBD" + (x.dw > 0 ? "+" : "") + x.dw, x.dh == null ? null : "\u9AD8" + (x.dh > 0 ? "+" : "") + x.dh].filter((v) => v != null).join(" ");
+        const text = x.text ? x.text.ok ? "\u4E00\u81F4" : `\u4E0D\u4E00\u81F4\uFF08\u5B9E\u9645\u300C${x.text.actual}\u300D\uFF09` : "";
+        lines.push(`| ${x.layer} | ${d.x},${d.y} | ${rt.x},${rt.y} | ${x.dx >= 0 ? "+" : ""}${x.dx}, ${x.dy >= 0 ? "+" : ""}${x.dy} | ${size || "-"} | ${text} | ${x.ok ? "PASS" : "FAIL"} |`);
+      }
+      if (r.rows.length > 40) lines.push(`| \u2026\u53E6\u6709 ${r.rows.length - 40} \u5C42 | | | | | | |`);
+      if (r.note) lines.push("", `> ${r.note}`);
+      return lines.join("\n");
+    };
+    var shrinkDesign = (r) => r.rows ? { ...r, rows: r.rows.slice(0, 30).map((x) => ({ layer: x.layer, dx: x.dx, dy: x.dy, ok: x.ok, text: x.text && x.text.ok ? void 0 : x.text })), unmatched: r.unmatched.slice(0, 30) } : r;
+    async function runCase({ title, steps, input, stopOnFail, timeoutMs, rerun, isolation }, extra) {
       ensure();
       const ctx = ctxOf();
       const ctrl = new AbortController();
@@ -75101,31 +76145,50 @@ ${JSON.stringify(r.element, null, 1)}`;
       ctx.signal = extra && extra.signal ? AbortSignal.any([extra.signal, ctrl.signal]) : ctrl.signal;
       S.auto.signal = ctx.signal;
       const token = extra && extra._meta && extra._meta.progressToken;
-      const onProgress = token === void 0 ? null : (done, total, r) => extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: done, total, message: `${r.i}. ${r.action} ${r.target} -> ${r.status}` } });
+      const onProgress = token === void 0 ? null : (done, total2, r) => extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: done, total: total2, message: `${r.i}. ${r.action} ${r.target} -> ${r.status}` } });
+      const total = Math.max(1, Math.min(MAX_RERUN, rerun || 1));
+      const runs = [];
       let result;
       try {
-        const list = await runSteps(S.auto, ctx, steps, { stopOnFail, onProgress });
-        const cancelled = !!(extra && extra.signal && extra.signal.aborted);
-        state.cases.push({ title, at: Date.now(), steps: list, input: input || steps, cancelled });
+        for (let n = 1; n <= total; n++) {
+          let iso = null;
+          if (n > 1) {
+            if (isolation === false) iso = "off";
+            else iso = await isolate(isolation).then((v) => v, (e) => "failed: " + e.message);
+          }
+          const stat = {};
+          const list = await runSteps(S.auto, ctx, steps, { stopOnFail, onProgress, stat });
+          const cancelled = !!(extra && extra.signal && extra.signal.aborted);
+          state.cases.push({ title, at: Date.now(), steps: list, input: input || steps, cancelled, group: total > 1 ? ctx.runSeq : void 0, rerun: total > 1 ? { n, total } : void 0, isolation: iso, setData: stat.setData || void 0 });
+          runs.push({ ok: list.every((s) => s.status === "PASS"), list, stat: stat.setData || null, cancelled, isolation: iso, summary: { steps: list.length, passed: list.filter((s) => s.status === "PASS").length, failed: list.filter((s) => s.status !== "PASS").length } });
+          if (cancelled || ctrl.signal.aborted || list.some((s) => s.status === "ERROR")) break;
+        }
+        const pick = total === 1 ? runs[0] : runs.find((r) => !r.ok && !r.cancelled) || runs[runs.length - 1];
+        const avg = (f) => Math.round(runs.reduce((a, r) => a + f(r), 0) / runs.length);
         result = {
-          ok: list.every((s) => s.status === "PASS"),
+          summary: pick.summary,
+          ok: pick.ok,
           title,
-          summary: { steps: list.length, passed: list.filter((s) => s.status === "PASS").length, failed: list.filter((s) => s.status !== "PASS").length },
-          steps: list.map((s) => ({
-            i: s.i,
-            action: s.action,
-            target: s.target,
-            status: s.status,
-            message: s.message,
-            hint: s.hint,
-            detail: s.detail,
-            screenshot: s.screenshot,
-            ms: s.ms,
-            exceptions: (s.exceptions || []).map(briefExc)
-          })),
-          cancelled,
-          timedOut: ctrl.signal.aborted
+          steps: mapSteps(pick.list),
+          cancelled: pick.cancelled,
+          timedOut: ctrl.signal.aborted,
+          setData: runs.some((r) => r.stat) ? {
+            calls: avg((r) => r.stat ? r.stat.calls : 0),
+            bytes: avg((r) => r.stat ? r.stat.bytes : 0),
+            maxBytes: runs.reduce((m, r) => Math.max(m, r.stat ? r.stat.maxBytes : 0), 0),
+            partial: runs.some((r) => r.stat && r.stat.partial)
+          } : void 0
         };
+        if (total > 1) {
+          const passed = runs.filter((r) => r.ok).length;
+          Object.assign(result, {
+            ok: passed === total,
+            passRate: +(passed / total).toFixed(2),
+            reruns: runs.length,
+            failedRuns: runs.map((r, i) => r.ok ? null : i + 1).filter((v) => v !== null),
+            runs: runs.map((r, i) => ({ run: i + 1, ok: r.ok, failed: r.summary.failed, isolation: r.isolation || void 0 }))
+          });
+        }
       } finally {
         clearTimeout(timer);
         S.auto.signal = null;
@@ -75168,7 +76231,7 @@ ${JSON.stringify(r.element, null, 1)}`;
           const want = resolveProject(a.project);
           applyArtifactsDir(want.projectRoot);
           const port = a.port || S && S.port || DEFAULT_PORT;
-          const debugPort = a.debugPort || DEFAULT_DEBUG_PORT;
+          const debugPort = a.debugPort || S && S.port === port && S.debugPort || DEFAULT_DEBUG_PORT;
           if (S && S.ideProject === want.ideProject && port === S.port && !S.auto.dead && !!S.jsCoverage === !!a.coverage) {
             await visit(ctxOf()).catch(() => null);
             await absorbLogs().catch(() => null);
@@ -75177,7 +76240,8 @@ ${JSON.stringify(r.element, null, 1)}`;
           if (a.coverage && !await debugVersion(debugPort)) throw new Error(NO_DEBUG_PORT(debugPort));
           if (S) await shutdown(S);
           const app = appPages(want.mpRoot);
-          S = { ...want, port, ...app, auto: null, mapper: null, jsCoverage: null, coverageError: null };
+          S = { ...want, port, debugPort, ...app, auto: null, mapper: null, jsCoverage: null, coverageError: null, net: null };
+          S.net = new NetworkEmulator({ port: debugPort, log: (m) => process.stderr.write("[net] " + m + "\n") });
           state = newState();
           let auto, reused = false;
           if (a.coverage) {
@@ -75246,23 +76310,239 @@ ${JSON.stringify(r.element, null, 1)}`;
       {
         name: "wxmp_run_steps",
         title: "\u6279\u91CF\u6267\u884C\u6D4B\u8BD5\u6B65\u9AA4",
-        description: "\u6838\u5FC3\u5DE5\u5177\uFF1A\u6309\u987A\u5E8F\u6279\u91CF\u6267\u884C\u6D4B\u8BD5\u6B65\u9AA4\uFF0C\u6BCF\u6B65\u7ED9\u51FA PASS/FAIL\u3001\u5B9E\u9645\u503C\u3001\u5F02\u5E38\u4E0E\u622A\u56FE\u8BC1\u636E\uFF0C\u7ED3\u679C\u8BA1\u5165\u4F1A\u8BDD\u8BB0\u5F55\u4E0E\u6700\u7EC8\u62A5\u544A\u3002\u6B65\u9AA4\u53C2\u6570\u5728\u6267\u884C\u524D\u5168\u91CF\u6821\u9A8C\uFF0C\u5199\u9519\u5219\u6574\u6279\u4E0D\u6267\u884C\u3002\u65AD\u8A00\u5931\u8D25\u9ED8\u8BA4\u7EE7\u7EED\u6267\u884C\u540E\u7EED\u6B65\u9AA4\uFF08\u5931\u8D25\u6B65\u9AA4\u81EA\u52A8\u622A\u56FE\uFF09\u3002\u5355\u6279\u6700\u591A 200 \u6B65\u3001\u9ED8\u8BA4\u603B\u8D85\u65F6 5 \u5206\u949F\uFF0C\u66F4\u957F\u7684\u7528\u4F8B\u62C6\u6210\u591A\u6279\u3002\n\n" + STEP_FIELDS,
+        description: "\u6838\u5FC3\u5DE5\u5177\uFF1A\u6309\u987A\u5E8F\u6279\u91CF\u6267\u884C\u6D4B\u8BD5\u6B65\u9AA4\uFF0C\u6BCF\u6B65\u7ED9\u51FA PASS/FAIL\u3001\u5B9E\u9645\u503C\u3001\u5F02\u5E38\u4E0E\u622A\u56FE\u8BC1\u636E\uFF0C\u7ED3\u679C\u8BA1\u5165\u4F1A\u8BDD\u8BB0\u5F55\u4E0E\u6700\u7EC8\u62A5\u544A\u3002\u6B65\u9AA4\u53C2\u6570\u5728\u6267\u884C\u524D\u5168\u91CF\u6821\u9A8C\uFF0C\u5199\u9519\u5219\u6574\u6279\u4E0D\u6267\u884C\u3002\u65AD\u8A00\u5931\u8D25\u9ED8\u8BA4\u7EE7\u7EED\u6267\u884C\u540E\u7EED\u6B65\u9AA4\uFF08\u5931\u8D25\u6B65\u9AA4\u81EA\u52A8\u622A\u56FE\uFF09\u3002\u5355\u6279\u6700\u591A 200 \u6B65\u3001\u9ED8\u8BA4\u603B\u8D85\u65F6 5 \u5206\u949F\uFF0C\u66F4\u957F\u7684\u7528\u4F8B\u62C6\u6210\u591A\u6279\u3002rerun \u53EF\u91CD\u590D\u6267\u884C\u591A\u6B21\u68C0\u67E5\u7A33\u5B9A\u6027\uFF08\u6BCF\u6B21\u91CD\u8DD1\u524D\u91CD\u65B0\u9694\u79BB\uFF09\uFF0C\u7ED3\u679C\u91CC\u5E26 setData \u8C03\u7528\u6B21\u6570\u4E0E\u6570\u636E\u91CF\u3002\n\n" + STEP_FIELDS,
         annotations: RW(),
         input: {
           title: z.string().min(1).describe("\u7528\u4F8B\u540D\uFF0C\u5199\u5165\u62A5\u544A"),
           steps: z.array(z.looseObject({ action: z.string().min(1) })).min(1).max(MAX_STEPS).describe("\u6B65\u9AA4\u6570\u7EC4\uFF0C\u6BCF\u9879 {action, ...\u53C2\u6570}"),
           stopOnFail: B.optional().describe("\u5931\u8D25\u5373\u505C\u6B62\u540E\u7EED\u6B65\u9AA4\uFF0C\u9ED8\u8BA4 false"),
-          timeoutMs: z.number().int().min(1e3).max(18e5).optional().describe("\u6574\u6279\u6B65\u9AA4\u7684\u603B\u8D85\u65F6\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4 300000"),
+          rerun: z.number().int().min(1).max(MAX_RERUN).optional().describe("\u91CD\u590D\u6267\u884C\u6B21\u6570\uFF0C\u9ED8\u8BA4 1\uFF1B\u5927\u4E8E 1 \u65F6\u8FD4\u56DE passRate\u3001failedRuns \u4E0E\u6BCF\u6B21\u7684\u7ED3\u679C\uFF0C\u5168\u90E8\u901A\u8FC7\u624D\u7B97\u901A\u8FC7"),
+          isolation: z.union([B, z.array(z.looseObject({ action: z.string().min(1) })).max(MAX_STEPS)]).optional().describe("\u91CD\u8DD1\u524D\u5982\u4F55\u9694\u79BB\uFF0C\u9ED8\u8BA4 true\uFF08\u8FD8\u539F\u5168\u90E8 mock \u4E0E\u7F51\u7EDC\u72B6\u6001\u3001\u56DE\u5230\u9996\u9875\uFF09\u3002false \u5173\u95ED\uFF1B\u4F20\u6B65\u9AA4\u6570\u7EC4\u5219\u6539\u4E3A\u6267\u884C\u8FD9\u4E9B\u6B65\u9AA4\u3002\u7528\u4F8B\u4F9D\u8D56\u7684 mock \u8981\u5199\u8FDB\u6B65\u9AA4\u91CC"),
+          timeoutMs: z.number().int().min(1e3).max(18e5).optional().describe("\u6574\u6279\u6B65\u9AA4\u7684\u603B\u8D85\u65F6\uFF08\u6BEB\u79D2\uFF0C\u542B\u91CD\u8DD1\uFF09\uFF0C\u9ED8\u8BA4 300000"),
           format: FORMAT
         },
         output: RunOut,
         handler: async (a, extra) => {
           const errs = validateSteps(a.steps);
           if (errs.length) throw new Error(stepErrMsg(errs));
-          return runCase({ title: a.title, steps: a.steps, stopOnFail: !!a.stopOnFail, timeoutMs: a.timeoutMs ?? 3e5 }, extra);
+          return runCase({ title: a.title, steps: a.steps, stopOnFail: !!a.stopOnFail, timeoutMs: a.timeoutMs ?? 3e5, rerun: a.rerun, isolation: a.isolation }, extra);
         },
         markdown: mdRun,
         shrink: shrinkRun
+      },
+      {
+        name: "wxmp_run_scenario",
+        title: "\u6267\u884C\u573A\u666F\u7528\u4F8B\u96C6",
+        description: "\u6309\u573A\u666F\u6587\u4EF6\u6279\u91CF\u6267\u884C\u7528\u4F8B\uFF1A\u6587\u4EF6\u628A\u300C\u524D\u7F6E \u2192 \u64CD\u4F5C \u2192 \u65AD\u8A00\u300D\u7EC4\u7EC7\u6210 given / when / then\uFF0C\u5168\u5C40 given \u5BF9\u6BCF\u4E2A\u7528\u4F8B\u751F\u6548\uFF0C\u6BCF\u4E2A\u7528\u4F8B\u7684\u6B65\u9AA4 = \u5168\u5C40 given + \u7528\u4F8B given + when + then\uFF08\u6B65\u9AA4\u5199\u6CD5\u4E0E wxmp_run_steps \u76F8\u540C\uFF0C\u6267\u884C\u524D\u5168\u91CF\u6821\u9A8C\uFF0C\u5199\u9519\u5219\u4E00\u4E2A\u90FD\u4E0D\u6267\u884C\uFF09\u3002\u573A\u666F\u6587\u4EF6\u662F\u7EAF JSON\uFF1A{name, given:[\u6B65\u9AA4], cases:[{title, given, when, then, rerun}]}\u3002\u9002\u5408\u56DE\u5F52\uFF1A\u4E00\u4EFD\u6587\u4EF6\u53CD\u590D\u8DD1\uFF0C\u914D\u5408 rerun \u68C0\u67E5\u7A33\u5B9A\u6027\u3002",
+        annotations: RW(),
+        input: {
+          file: STR.describe("\u573A\u666F\u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84\uFF08JSON\uFF09"),
+          only: z.union([STR, z.array(STR)]).optional().describe("\u53EA\u6267\u884C\u6807\u9898\u5305\u542B\u8FD9\u4E9B\u5173\u952E\u5B57\u7684\u7528\u4F8B"),
+          rerun: z.number().int().min(1).max(MAX_RERUN).optional().describe("\u6BCF\u4E2A\u7528\u4F8B\u7684\u91CD\u590D\u6267\u884C\u6B21\u6570\uFF0C\u8986\u76D6\u7528\u4F8B\u91CC\u7684 rerun\uFF1B\u9ED8\u8BA4\u7528\u4F8B\u91CC\u7684 rerun\uFF0C\u6CA1\u6709\u5219\u4E3A 1"),
+          timeoutMs: z.number().int().min(1e3).max(18e5).optional().describe("\u6BCF\u4E2A\u7528\u4F8B\u7684\u603B\u8D85\u65F6\uFF08\u6BEB\u79D2\uFF0C\u542B\u91CD\u8DD1\uFF09\uFF0C\u9ED8\u8BA4 300000"),
+          format: FORMAT
+        },
+        output: ScenarioOut,
+        handler: async (a, extra) => {
+          ensure();
+          const scenario = compile(loadScenario(a.file), { only: a.only, rerun: a.rerun });
+          if (scenario.errors) throw new Error(stepErrMsg(scenario.errors));
+          if (!scenario.cases.length) throw new Error(`only \u6CA1\u6709\u5339\u914D\u5230\u7528\u4F8B\uFF08\u5171 ${scenario.all} \u4E2A\uFF09\u3002\u53EF\u7528\u7684\u7528\u4F8B\u6807\u9898\uFF1A${compile(loadScenario(a.file)).cases.map((c) => `\u300C${c.title}\u300D`).join("")}`);
+          const cases = [];
+          for (const c of scenario.cases) {
+            const r = await runCase({ title: c.title, steps: c.steps, input: c.steps, stopOnFail: false, timeoutMs: a.timeoutMs ?? 3e5, rerun: c.rerun, isolation: true }, extra);
+            cases.push({ title: c.title, ok: r.ok, ...r.summary, passRate: r.passRate, reruns: r.reruns, failedRuns: r.failedRuns, firstFail: firstFail(r.steps), setData: r.setData });
+          }
+          return { ok: cases.every((c) => c.ok), scenario: scenario.name, file: a.file, cases, summary: { cases: cases.length, passed: cases.filter((c) => c.ok).length, failed: cases.filter((c) => !c.ok).length, rerunCases: cases.filter((c) => (c.reruns || 1) > 1).length }, coverage: coverage(ctxOf()) };
+        },
+        markdown: mdScenario,
+        shrink: shrinkScenario
+      },
+      {
+        name: "wxmp_plan_behavior",
+        title: "\u751F\u6210\u884C\u4E3A\u6D4B\u8BD5\u5B9E\u65BD\u65B9\u6848",
+        description: "\u751F\u6210\u300A\u884C\u4E3A\u6D4B\u8BD5\u5B9E\u65BD\u65B9\u6848\u300B\uFF1A\u626B\u63CF\u5DE5\u7A0B\u91CC\u7684\u5355\u5143\u6D4B\u8BD5\uFF0C\u9010\u9875\u6253\u5F00\u9875\u9762\u91C7\u96C6\u53EF\u4EA4\u4E92\u5143\u7D20\uFF0C\u4EA7\u51FA\u4E00\u4EFD\u542B\u53EF\u6267\u884C\u7528\u4F8B JSON \u7684 Markdown \u6587\u6863\u3002\u6BCF\u6761\u7528\u4F8B\u5206\u4E09\u7C7B\uFF1A\u9875\u9762\u57FA\u7EBF\uFF08\u6253\u5F00\u9875\u9762\u4E0D\u62A5\u5F02\u5E38\uFF0C\u53EF\u76F4\u63A5\u6267\u884C\uFF09\u3001\u5355\u5143\u6D4B\u8BD5\u8F6C\u6362\uFF08\u64CD\u4F5C\u4E0E\u9884\u671F\u5F85\u8865\u5145\uFF09\u3002\u6587\u6863\u9700\u8981\u7528\u6237\u5BA1\u6838\u540E\u624D\u80FD\u6267\u884C\uFF08\u89C1 wxmp_run_behavior\uFF09\u3002",
+        annotations: RW(),
+        input: {
+          pages: z.array(STR).optional().describe("\u53EA\u91C7\u96C6\u8FD9\u4E9B\u9875\u9762\u7684\u5143\u7D20\uFF08\u9ED8\u8BA4 app.json \u91CC\u7684\u5168\u90E8\u9875\u9762\uFF0C\u6700\u591A 30 \u4E2A\uFF09"),
+          inspectPages: B.optional().describe("\u662F\u5426\u9010\u9875\u6253\u5F00\u9875\u9762\u91C7\u96C6\u53EF\u4EA4\u4E92\u5143\u7D20\uFF0C\u9ED8\u8BA4 true\uFF08\u4F1A\u4F9D\u6B21\u6253\u5F00\u5404\u9875\u9762\u518D\u56DE\u5230\u5F53\u524D\u9875\uFF09\uFF1B\u4F20 false \u5219\u6587\u6863\u91CC\u4E0D\u542B\u5143\u7D20\u6E05\u5355"),
+          format: FORMAT
+        },
+        output: {
+          ok: B,
+          file: STR,
+          project: STR,
+          framework: STR,
+          pages: z.array(STR),
+          unitTests: z.object({ files: N, cases: N, active: N }),
+          cases: z.object({ total: N, ready: N, draft: N }),
+          pageElements: z.record(STR, N.nullable()),
+          note: STR,
+          ...TAIL
+        },
+        handler: async (a) => {
+          ensure();
+          const keep = { exc: state.exceptions.length, logs: state.logs.length };
+          const tests = behavior.scanUnitTests(S.srcRoot);
+          let pages = a.pages ? S.pages.filter((p) => a.pages.includes(p)) : S.pages;
+          const pageEls = {};
+          try {
+            if (a.inspectPages !== false) {
+              const start3 = await S.auto.top().catch(() => null);
+              for (const p of pages.slice(0, 30)) {
+                try {
+                  await S.auto.navigate(S.tabs.includes(p) ? "switchTab" : "reLaunch", "/" + p);
+                  await sleep(600);
+                  const info = await S.auto.inspect();
+                  pageEls[p] = info.elements.filter((e) => e.selector).map((e) => ({ tag: e.tag, selector: e.selector, text: e.text }));
+                } catch (e) {
+                  pageEls[p] = null;
+                }
+              }
+              if (start3) await S.auto.navigate("reLaunch", "/" + norm(start3.path)).catch(() => null);
+            }
+          } finally {
+            state.exceptions.length = keep.exc;
+            state.logs.length = keep.logs;
+          }
+          const planFile = path.join(ARTIFACTS_DIR, "plans", "behavior-plan-" + stamp() + ".md");
+          const md = behavior.buildPlanMd({ project: S.projectRoot, framework: S.framework, tests, pages, pageEls, isTab: (p) => S.tabs.includes(p), planFile });
+          fs.mkdirSync(path.dirname(planFile), { recursive: true });
+          fs.writeFileSync(planFile, md);
+          const plan = behavior.parsePlan(planFile);
+          const ready = plan.cases.filter((c) => !behavior.isDraft(c)).length;
+          return {
+            ok: true,
+            file: planFile,
+            project: S.projectRoot,
+            framework: S.framework,
+            pages,
+            unitTests: { files: tests.files.length, cases: tests.cases.length, active: tests.cases.filter((c) => !c.skipped).length },
+            cases: { total: plan.cases.length, ready, draft: plan.cases.length - ready },
+            pageElements: Object.fromEntries(pages.map((p) => [p, pageEls[p] ? pageEls[p].length : null])),
+            note: "\u65B9\u6848\u5DF2\u751F\u6210\uFF0C\u9700\u8981\u7528\u6237\u5BA1\u6838\u3002\u628A\u7528\u4F8B\u6E05\u5355\u548C\u5F85\u8865\u5145\u9879\u5C55\u793A\u7ED9\u7528\u6237\uFF1B\u7528\u6237\u786E\u8BA4\u6216\u8865\u5145\u540E\u8C03\u7528 wxmp_run_behavior {file, approved: true} \u6267\u884C\u3002\u672A\u83B7\u786E\u8BA4\u4E0D\u8981\u6267\u884C\u3002"
+          };
+        },
+        markdown: (r) => {
+          const lines = [`**\u884C\u4E3A\u6D4B\u8BD5\u5B9E\u65BD\u65B9\u6848\u5DF2\u751F\u6210**\uFF1A${r.file}`, "", `- \u5DE5\u7A0B\uFF1A${r.project}\uFF08${r.framework}\uFF09`, `- \u5355\u5143\u6D4B\u8BD5\uFF1A${r.unitTests.files} \u4E2A\u6587\u4EF6 \xB7 ${r.unitTests.cases} \u6761\u7528\u4F8B${r.unitTests.files ? "" : "\uFF08\u672A\u53D1\u73B0\u5355\u5143\u6D4B\u8BD5\uFF09"}`, `- \u884C\u4E3A\u7528\u4F8B\uFF1A${r.cases.total} \u6761\uFF0C\u53EF\u76F4\u63A5\u6267\u884C ${r.cases.ready} \u6761\uFF0C\u5F85\u8865\u5145 ${r.cases.draft} \u6761`, `- \u5DF2\u91C7\u96C6\u5143\u7D20\u7684\u9875\u9762\uFF1A${Object.values(r.pageElements).filter((n) => n != null).length} / ${r.pages.length}`];
+          if (r.note) lines.push("", `> ${r.note}`);
+          return lines.join("\n");
+        }
+      },
+      {
+        name: "wxmp_run_behavior",
+        title: "\u6267\u884C\u884C\u4E3A\u6D4B\u8BD5\u65B9\u6848",
+        description: "\u6309\u5BA1\u6838\u901A\u8FC7\u7684\u300A\u884C\u4E3A\u6D4B\u8BD5\u5B9E\u65BD\u65B9\u6848\u300B\u6267\u884C\u884C\u4E3A\u6D4B\u8BD5\u3002\u5FC5\u987B\u5148\u7531\u7528\u6237\u5BA1\u6838\u65B9\u6848\uFF0C\u518D\u5E26 approved: true \u8C03\u7528\uFF1B\u6B65\u9AA4\u5199\u6CD5\u4E0E wxmp_run_steps \u76F8\u540C\uFF0C\u6267\u884C\u524D\u5168\u91CF\u6821\u9A8C\u3002\u5F85\u8865\u5145\u7684\u7528\u4F8B\uFF08\u6CA1\u6709\u64CD\u4F5C\u4E5F\u6CA1\u6709\u9884\u671F\uFF09\u4F1A\u88AB\u8DF3\u8FC7\u3002\u7ED3\u679C\u8BA1\u5165\u4F1A\u8BDD\u8BB0\u5F55\u4E0E\u6700\u7EC8\u62A5\u544A\u3002",
+        annotations: RW(),
+        input: {
+          file: STR.describe("\u65B9\u6848\u6587\u6863\u8DEF\u5F84\uFF08wxmp_plan_behavior \u8FD4\u56DE\u7684 file\uFF09"),
+          approved: z.boolean().describe("\u7528\u6237\u5DF2\u5BA1\u6838\u901A\u8FC7\u65B9\u6848\u3002\u5FC5\u987B\u4E3A true \u624D\u4F1A\u6267\u884C"),
+          only: z.union([STR, z.array(STR)]).optional().describe("\u53EA\u6267\u884C\u6807\u9898\u5305\u542B\u8FD9\u4E9B\u5173\u952E\u5B57\u7684\u7528\u4F8B"),
+          rerun: z.number().int().min(1).max(MAX_RERUN).optional().describe("\u6BCF\u4E2A\u7528\u4F8B\u7684\u91CD\u590D\u6267\u884C\u6B21\u6570\uFF0C\u8986\u76D6\u7528\u4F8B\u91CC\u7684 rerun\uFF1B\u9ED8\u8BA4 1"),
+          timeoutMs: z.number().int().min(1e3).max(18e5).optional().describe("\u6BCF\u4E2A\u7528\u4F8B\u7684\u603B\u8D85\u65F6\uFF08\u6BEB\u79D2\uFF0C\u542B\u91CD\u8DD1\uFF09\uFF0C\u9ED8\u8BA4 300000"),
+          format: FORMAT
+        },
+        output: { ...ScenarioOut, skipped: z.array(STR).optional(), plan: STR.optional() },
+        handler: async (a, extra) => {
+          if (a.approved !== true) throw new Error("\u672A\u83B7\u786E\u8BA4\uFF1A\u884C\u4E3A\u6D4B\u8BD5\u65B9\u6848\u9700\u8981\u7528\u6237\u5BA1\u6838\u901A\u8FC7\u540E\u624D\u80FD\u6267\u884C\u3002\u8BF7\u628A\u65B9\u6848\u5185\u5BB9\u7ED9\u7528\u6237\u786E\u8BA4\uFF0C\u786E\u8BA4\u540E\u5E26 approved: true \u91CD\u65B0\u8C03\u7528");
+          ensure();
+          const plan = behavior.parsePlan(a.file);
+          const runnable = plan.cases.filter((c) => !behavior.isDraft(c));
+          const skipped = plan.cases.filter(behavior.isDraft).map((c) => c.title);
+          if (!runnable.length) throw new Error("\u65B9\u6848\u91CC\u6CA1\u6709\u53EF\u6267\u884C\u7684\u7528\u4F8B\uFF1A\u6240\u6709\u7528\u4F8B\u90FD\u7F3A\u5C11\u64CD\u4F5C\uFF08when\uFF09\u548C\u9884\u671F\uFF08then\uFF09\u3002\u8BF7\u5728\u65B9\u6848\u6587\u6863\u7684 JSON \u91CC\u8865\u5145\u540E\u518D\u6267\u884C");
+          const scenario = compile({ ...plan, cases: runnable }, { rerun: a.rerun });
+          if (scenario.errors) throw new Error(stepErrMsg(scenario.errors));
+          const only = a.only ? [].concat(a.only) : null;
+          const picked = only ? scenario.cases.filter((c) => only.some((k) => c.title.includes(k))) : scenario.cases;
+          if (!picked.length) throw new Error(`only \u6CA1\u6709\u5339\u914D\u5230\u7528\u4F8B\uFF08\u5171 ${scenario.cases.length} \u4E2A\u53EF\u6267\u884C\uFF09\u3002\u53EF\u7528\u7684\u7528\u4F8B\u6807\u9898\uFF1A${scenario.cases.map((c) => `\u300C${c.title}\u300D`).join("")}`);
+          const cases = [];
+          for (const c of picked) {
+            const r = await runCase({ title: c.title, steps: c.steps, input: c.steps, stopOnFail: true, timeoutMs: a.timeoutMs ?? 3e5, rerun: c.rerun, isolation: true }, extra);
+            cases.push({ title: c.title, ok: r.ok, ...r.summary, passRate: r.passRate, reruns: r.reruns, failedRuns: r.failedRuns, firstFail: firstFail(r.steps), setData: r.setData });
+          }
+          return { ok: cases.every((c) => c.ok), scenario: plan.name || "\u884C\u4E3A\u6D4B\u8BD5", file: a.file, cases, skipped: skipped.length ? skipped : void 0, summary: { cases: cases.length, passed: cases.filter((c) => c.ok).length, failed: cases.filter((c) => !c.ok).length, rerunCases: cases.filter((c) => (c.reruns || 1) > 1).length }, coverage: coverage(ctxOf()) };
+        },
+        markdown: (r) => mdScenario(r) + (r.skipped && r.skipped.length ? `
+
+**\u5DF2\u8DF3\u8FC7 ${r.skipped.length} \u6761\u5F85\u8865\u5145\u7684\u7528\u4F8B**\uFF08\u6CA1\u6709\u64CD\u4F5C\u548C\u9884\u671F\uFF0C\u4E0D\u6267\u884C\uFF09` : ""),
+        shrink: (r) => ({ ...shrinkScenario(r), skipped: r.skipped && r.skipped.slice(0, 20) })
+      },
+      {
+        name: "wxmp_compare_design",
+        title: "\u8BBE\u8BA1\u56FE\u8FD8\u539F\u5EA6\u6BD4\u5BF9",
+        description: "\u8BBE\u8BA1\u56FE\u8FD8\u539F\u5EA6\u6D4B\u8BD5\uFF1A\u628A\u8BBE\u8BA1\u7A3F\u4E0E\u5F53\u524D\u9875\u9762\u6BD4\u5BF9\u3002design \u4F20 Pencil \u8BBE\u8BA1\u7A3F\uFF08.pen\uFF09\u65F6\uFF0C\u6309\u56FE\u5C42\u540D\uFF08#id / .class\uFF09\u6216\u6587\u672C\u628A\u8BBE\u8BA1\u56FE\u5C42\u5BF9\u5E94\u5230\u9875\u9762\u5143\u7D20\uFF0C\u9010\u5C42\u6BD4\u5BF9\u4F4D\u7F6E\u3001\u5C3A\u5BF8\u3001\u6587\u672C\u3001\u5B57\u4F53\u989C\u8272\u4E0E\u5B57\u53F7\uFF0C\u7ED9\u51FA\u8FD8\u539F\u5EA6\u8BC4\u5206\uFF1Bdesign \u4F20\u56FE\u7247\uFF08PNG \u8DEF\u5F84\u6216 URL\uFF09\u65F6\uFF0C\u4E0E\u5F53\u524D\u622A\u56FE\u505A\u50CF\u7D20\u5DEE\u5F02\uFF08\u4EC5\u4F9B\u53C2\u8003\uFF09\u3002\u9700\u8981\u5F00\u53D1\u8005\u5DE5\u5177\u4EE5\u8FDC\u7A0B\u8C03\u8BD5\u7AEF\u53E3\uFF08\u9ED8\u8BA4 9222\uFF09\u542F\u52A8\u3002design \u4E3A\u5FC5\u586B\uFF0C\u6765\u6E90\u7531\u7528\u6237\u63D0\u4F9B\u3002",
+        annotations: RO,
+        input: {
+          // design 在 schema 里不设为必填：这样缺失时返回下面这句可操作的提示（来源要向用户要），而不是参数校验错误
+          design: STR.optional().describe("\u8BBE\u8BA1\u7A3F\u6765\u6E90\uFF08\u5FC5\u586B\uFF09\uFF1A.pen \u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84\u3001PNG \u56FE\u7247\u8DEF\u5F84\u6216\u53EF\u76F4\u63A5\u4E0B\u8F7D\u7684\u56FE\u7247\u5730\u5740"),
+          frame: STR.optional().describe("\u8BBE\u8BA1\u7A3F\u91CC\u4F5C\u4E3A\u753B\u5E03\u7684\u6839\u56FE\u5C42 id \u6216\u540D\u79F0\uFF08.pen \u6709\u591A\u4E2A\u753B\u677F\u65F6\u4F7F\u7528\uFF09\uFF1B\u9ED8\u8BA4\u53D6\u7B2C\u4E00\u4E2A\u5E26\u5C3A\u5BF8\u7684\u56FE\u5C42"),
+          page: STR.optional().describe("\u8BBE\u8BA1\u7A3F\u5BF9\u5E94\u7684\u9875\u9762\u8DEF\u5F84\uFF08\u5982 pages/index/index\uFF09\uFF1A\u4F20\u5165\u65F6\u5148\u6253\u5F00\u8BE5\u9875\u9762\u518D\u6BD4\u5BF9\uFF1B\u4E0D\u4F20\u5219\u6BD4\u5BF9\u5F53\u524D\u9875\u9762"),
+          offsetY: z.union([z.number(), z.literal("auto")]).optional().describe("\u9875\u9762\u5185\u5BB9\u76F8\u5BF9\u8BBE\u8BA1\u7A3F\u7684\u7EB5\u5411\u504F\u79FB\uFF08\u50CF\u7D20\uFF09\uFF1A\u9ED8\u8BA4 auto\uFF08\u81EA\u5B9A\u4E49\u5BFC\u822A\u680F\u4E3A 0\uFF0C\u5426\u5219\u4E3A\u72B6\u6001\u680F\u9AD8\u5EA6 + \u5BFC\u822A\u680F 44\uFF09\uFF1B\u5185\u5BB9\u533A\u6574\u4F53\u4E0B\u79FB\u4E0D\u540C\u65F6\u4F20\u5B9E\u9645\u503C"),
+          offsetX: N.optional().describe("\u9875\u9762\u5185\u5BB9\u76F8\u5BF9\u8BBE\u8BA1\u7A3F\u7684\u6A2A\u5411\u504F\u79FB\uFF08\u50CF\u7D20\uFF09\uFF0C\u9ED8\u8BA4 0"),
+          tolerance: N.optional().describe("\u4F4D\u7F6E\u4E0E\u5C3A\u5BF8\u5141\u8BB8\u7684\u504F\u5DEE\uFF08\u50CF\u7D20\uFF09\uFF0C\u9ED8\u8BA4 2"),
+          format: FORMAT
+        },
+        output: {
+          ok: B,
+          design: z.unknown(),
+          page: STR,
+          scale: N,
+          offsetY: N,
+          summary: z.object({ compared: N, passed: N, failed: N, unmatched: N, textRate: N.nullable(), styleRate: N.nullable(), score: N }).nullable(),
+          globalOffset: z.unknown().nullable(),
+          rows: z.array(z.unknown()),
+          unmatched: z.array(STR),
+          image: z.unknown().optional(),
+          note: STR.optional(),
+          ...TAIL
+        },
+        handler: async (a) => {
+          if (!a.design) throw new Error(design.NO_DESIGN);
+          ensure();
+          try {
+            if (a.page) {
+              await S.auto.navigate(S.tabs.includes(norm(a.page)) ? "switchTab" : "reLaunch", "/" + norm(a.page));
+              await sleep(800);
+            }
+            const des = await design.loadDesign(a.design);
+            const top = await S.auto.top();
+            if (!top) throw new Error("\u5F53\u524D\u6CA1\u6709\u6253\u5F00\u7684\u9875\u9762\uFF0C\u65E0\u6CD5\u6BD4\u5BF9\u8BBE\u8BA1\u56FE");
+            const pagePath = norm(top.path);
+            const shotFile = path.join(ARTIFACTS_DIR, "shots", "design-" + stamp() + ".png");
+            await S.auto.screenshot(shotFile);
+            const shotBuf = fs.readFileSync(shotFile);
+            const base = { design: { source: des.source, kind: des.kind, frame: des.frame || null }, page: pagePath };
+            if (des.kind === "image") {
+              const offsetY2 = a.offsetY == null || a.offsetY === "auto" ? navOffsetY(S.mpRoot, pagePath) : a.offsetY;
+              const cssW = await design.measure({ port: S.debugPort || DEFAULT_DEBUG_PORT, ideProject: S.ideProject, pagePath, selectors: [] }).then((rt2) => rt2.innerWidth, () => 375);
+              const density = shotBuf.readUInt32BE(16) / cssW;
+              const top2 = design.imageDiff(des.image, shotBuf, 0);
+              const content = design.imageDiff(des.image, shotBuf, Math.round(offsetY2 * density));
+              const diff = !content.error && content.diffRatio < top2.diffRatio ? { ...content, alignment: "content" } : { ...top2, alignment: "top" };
+              const diffFile = path.join(ARTIFACTS_DIR, "diffs", "design-diff-" + stamp() + ".png");
+              if (diff.diffBuffer) {
+                fs.mkdirSync(path.dirname(diffFile), { recursive: true });
+                fs.writeFileSync(diffFile, diff.diffBuffer);
+              }
+              return { ...base, ok: !diff.error, scale: shotBuf.readUInt32BE(16) / PNG_WIDTH(des.image), offsetY: offsetY2, summary: null, globalOffset: null, rows: [], unmatched: [], image: { diffRatio: diff.diffRatio, changedPixels: diff.changedPixels, compared: diff.compared, boundingBox: diff.boundingBox, alignment: diff.alignment, skippedTop: diff.diffRatio === top2.diffRatio ? 0 : Math.round(offsetY2 * density), screenshot: shotFile, diffFile: diff.diffBuffer ? diffFile : void 0, referenceOnly: true }, note: "\u56FE\u7247\u6BD4\u5BF9\u53EA\u4F5C\u53C2\u8003\uFF1A\u50CF\u7D20\u5DEE\u5F02\u53D7\u72B6\u6001\u680F\u4E0E\u5BFC\u822A\u680F\u3001\u5B57\u4F53\u6E32\u67D3\u548C\u52A8\u6001\u5185\u5BB9\u5F71\u54CD\uFF0C\u4E0D\u80FD\u4F5C\u4E3A\u8FD8\u539F\u5EA6\u7684\u7ED3\u8BBA\u3002" };
+            }
+            const selectorOf = (l) => l.name && /^[.#][\w-]+$/.test(l.name) ? l.name : null;
+            const rt = await design.measure({ port: S.debugPort || DEFAULT_DEBUG_PORT, ideProject: S.ideProject, pagePath, selectors: [...new Set(des.layers.map(selectorOf).filter(Boolean))] });
+            const offsetY = a.offsetY == null || a.offsetY === "auto" ? navOffsetY(S.mpRoot, pagePath) : a.offsetY;
+            const offsetX = a.offsetX || 0;
+            const res = design.compareLayers(des, rt, { offsetX, offsetY, tolerance: a.tolerance ?? 2 });
+            const passed = res.rows.filter((r) => r.ok).length;
+            const textOk = res.rows.filter((r) => r.text).every((r) => r.text.ok);
+            const score = Math.round(60 * (res.summary.compared ? passed / res.summary.compared : 0) + 25 * ((res.summary.textRate == null ? 100 : res.summary.textRate) / 100) + 15 * ((res.summary.styleRate == null ? 100 : res.summary.styleRate) / 100));
+            const out = { ...base, ok: passed === res.rows.length && textOk, scale: res.scale, offsetY, summary: { ...res.summary, failed: res.rows.length - passed, score }, globalOffset: res.globalOffset, rows: res.rows, unmatched: res.unmatched, note: res.rows.length ? void 0 : "\u8BBE\u8BA1\u56FE\u5C42\u6CA1\u6709\u5BF9\u5E94\u5230\u5F53\u524D\u9875\u9762\u7684\u4EFB\u4F55\u5143\u7D20\uFF1A\u8BF7\u786E\u8BA4\u5C0F\u7A0B\u5E8F\u505C\u5728\u8BBE\u8BA1\u7A3F\u5BF9\u5E94\u7684\u9875\u9762\uFF0C\u5E76\u4E14\u5143\u7D20\u7684 id / class\uFF08\u6216\u6587\u672C\uFF09\u4E0E\u8BBE\u8BA1\u56FE\u5C42\u540D\u4E00\u81F4\uFF08\u7528 wxmp_inspect_page \u67E5\u770B\uFF09\u3002" };
+            return out;
+          } finally {
+            await absorbLogs().catch(() => null);
+            await recovered().catch(() => null);
+          }
+        },
+        markdown: mdDesign,
+        shrink: shrinkDesign
       },
       {
         name: "wxmp_smoke_pages",
@@ -75331,7 +76611,7 @@ ${JSON.stringify(r.element, null, 1)}`;
       {
         name: "wxmp_generate_report",
         title: "\u751F\u6210\u6D4B\u8BD5\u62A5\u544A",
-        description: "\u628A\u672C\u6B21\u4F1A\u8BDD\u7684\u5168\u90E8\u7528\u4F8B\u3001\u5F02\u5E38\uFF08\u542B\u6E90\u7801\u4F4D\u7F6E\uFF09\u3001\u8BBF\u95EE\u8986\u76D6\u7387\u3001JS \u7CBE\u786E\u8986\u76D6\u7387\uFF08attach \u65F6 coverage: true \u624D\u6709\uFF09\u3001mock \u8BB0\u5F55\u751F\u6210\u5355\u6587\u4EF6 HTML + JUnit \u62A5\u544A\u3002\u53EF\u91CD\u590D\u8C03\u7528\uFF1A\u6BCF\u6B21\u751F\u6210\u65B0\u6587\u4EF6\uFF0C\u9ED8\u8BA4\u4E0D\u6E05\u7A7A\u8BB0\u5F55\uFF08\u53EF\u7EE7\u7EED\u6267\u884C\u540E\u518D\u6B21\u751F\u6210\uFF09\uFF1BclearRecords: true \u5728\u751F\u6210\u540E\u6E05\u7A7A\u3002",
+        description: "\u628A\u672C\u6B21\u4F1A\u8BDD\u7684\u5168\u90E8\u7528\u4F8B\u3001\u5F02\u5E38\uFF08\u542B\u6E90\u7801\u4F4D\u7F6E\uFF09\u3001\u8BBF\u95EE\u8986\u76D6\u7387\u3001JS \u7CBE\u786E\u8986\u76D6\u7387\uFF08attach \u65F6 coverage: true \u624D\u6709\uFF09\u3001setData \u6027\u80FD\u3001\u91CD\u8DD1\u7A33\u5B9A\u6027\uFF08rerun > 1 \u7684\u7528\u4F8B\uFF09\u3001mock \u8BB0\u5F55\u751F\u6210\u5355\u6587\u4EF6 HTML + JUnit \u62A5\u544A\u3002\u53EF\u91CD\u590D\u8C03\u7528\uFF1A\u6BCF\u6B21\u751F\u6210\u65B0\u6587\u4EF6\uFF0C\u9ED8\u8BA4\u4E0D\u6E05\u7A7A\u8BB0\u5F55\uFF08\u53EF\u7EE7\u7EED\u6267\u884C\u540E\u518D\u6B21\u751F\u6210\uFF09\uFF1BclearRecords: true \u5728\u751F\u6210\u540E\u6E05\u7A7A\u3002",
         annotations: RW({ destructiveHint: true }),
         input: {
           title: STR.optional().describe("\u62A5\u544A\u6807\u9898\uFF0C\u9ED8\u8BA4\u300C\u5C0F\u7A0B\u5E8F\u81EA\u52A8\u5316\u6D4B\u8BD5\u62A5\u544A \xB7 <\u9879\u76EE\u540D>\u300D"),
@@ -75354,7 +76634,8 @@ ${JSON.stringify(r.element, null, 1)}`;
             exceptions: state.exceptions.filter((e) => !e.expected).length,
             expectedExceptions: state.exceptions.filter((e) => e.expected).length,
             ms: steps.reduce((n, s) => n + (s.ms || 0), 0),
-            coverage: cov
+            coverage: cov,
+            ...stabilityOf(cases)
           };
           if (S.jsCoverage) {
             try {
@@ -75396,19 +76677,21 @@ ${JSON.stringify(r.element, null, 1)}`;
       {
         name: "wxmp_reset_session",
         title: "\u6062\u590D\u6D4B\u8BD5\u73AF\u5883",
-        description: "\u628A\u5C0F\u7A0B\u5E8F\u6062\u590D\u5230\u5E72\u51C0\u72B6\u6001\uFF0C\u4FBF\u4E8E\u6267\u884C\u4E0B\u4E00\u4E2A\u7528\u4F8B\uFF1A\u8FD8\u539F\u672C\u5DE5\u5177\u505A\u8FC7\u7684\u5168\u90E8 mock\u3001\u56DE\u5230\u9996\u9875\uFF08home=false \u4FDD\u7559\u5F53\u524D\u9875\u9762\uFF09\u3002\u9ED8\u8BA4\u4E0D\u6E05\u7A7A\u7528\u4F8B\u4E0E\u5F02\u5E38\u8BB0\u5F55\uFF08\u62A5\u544A\u4E0D\u53D7\u5F71\u54CD\uFF09\uFF1BclearRecords: true \u624D\u6E05\u7A7A\u8BB0\u5F55\u4E0E mock \u8C03\u7528\u8BB0\u5F55\u3002",
+        description: "\u628A\u5C0F\u7A0B\u5E8F\u6062\u590D\u5230\u5E72\u51C0\u72B6\u6001\uFF0C\u4FBF\u4E8E\u6267\u884C\u4E0B\u4E00\u4E2A\u7528\u4F8B\uFF1A\u8FD8\u539F\u672C\u5DE5\u5177\u505A\u8FC7\u7684\u5168\u90E8 mock \u548C\u7F51\u7EDC\u6A21\u62DF\uFF08\u79BB\u7EBF / \u8282\u6D41 / \u5C4F\u853D\uFF09\u3001\u56DE\u5230\u9996\u9875\uFF08home=false \u4FDD\u7559\u5F53\u524D\u9875\u9762\uFF09\u3002clearStorage: true \u540C\u65F6\u6E05\u7A7A\u672C\u5730\u7F13\u5B58\u3002\u9ED8\u8BA4\u4E0D\u6E05\u7A7A\u7528\u4F8B\u4E0E\u5F02\u5E38\u8BB0\u5F55\uFF08\u62A5\u544A\u4E0D\u53D7\u5F71\u54CD\uFF09\uFF1BclearRecords: true \u624D\u6E05\u7A7A\u8BB0\u5F55\u4E0E mock \u8C03\u7528\u8BB0\u5F55\u3002",
         annotations: RW({ idempotentHint: true }),
         input: {
           home: B.optional().describe("\u56DE\u5230\u9996\u9875\uFF0C\u9ED8\u8BA4 true"),
+          clearStorage: B.optional().describe("\u6E05\u7A7A\u672C\u5730\u7F13\u5B58\uFF08wx.clearStorageSync\uFF09\uFF0C\u9ED8\u8BA4 false"),
           clearRecords: B.optional().describe("\u540C\u65F6\u6E05\u7A7A\u7528\u4F8B\u3001\u5F02\u5E38\u3001\u65E5\u5FD7\u4E0E mock \u8C03\u7528\u8BB0\u5F55\uFF0C\u9ED8\u8BA4 false"),
           format: FORMAT
         },
-        output: { ok: B, restored: z.array(STR), page: STR.nullable(), recordsCleared: B, ...TAIL },
+        output: { ok: B, restored: z.array(STR), networkRestored: B, storageCleared: B, page: STR.nullable(), recordsCleared: B, ...TAIL },
         handler: async (a) => {
           ensure();
           try {
             await absorbLogs();
             const restored = [...S.auto.mocks.keys()];
+            const networkRestored = S.net ? await S.net.restore() : false;
             await S.auto.restoreAll();
             let page = null;
             if (a.home !== false) {
@@ -75416,16 +76699,17 @@ ${JSON.stringify(r.element, null, 1)}`;
               state.cov.lastPageId = null;
             }
             await absorbLogs();
+            if (a.clearStorage) await S.auto.send("App.callWxMethod", { method: "clearStorageSync", args: [] });
             if (a.clearRecords) {
               clearRecords();
               await S.auto.clearMockCalls().catch(() => null);
             }
-            return { ok: true, restored, page, recordsCleared: !!a.clearRecords };
+            return { ok: true, restored, networkRestored, storageCleared: !!a.clearStorage, page, recordsCleared: !!a.clearRecords };
           } finally {
             await recovered().catch(() => null);
           }
         },
-        markdown: (r) => [`**\u5DF2\u6062\u590D**${r.page ? `\uFF0C\u5F53\u524D\u9875\u9762 ${r.page}` : "\uFF08\u4FDD\u7559\u5F53\u524D\u9875\u9762\uFF09"}`, `- \u8FD8\u539F mock\uFF1A${r.restored.length ? r.restored.join("\u3001") : "\u65E0"}`, `- \u7528\u4F8B\u4E0E\u5F02\u5E38\u8BB0\u5F55\uFF1A${r.recordsCleared ? "\u5DF2\u6E05\u7A7A" : "\u4FDD\u7559\uFF08\u9ED8\u8BA4\uFF09"}`].join("\n")
+        markdown: (r) => [`**\u5DF2\u6062\u590D**${r.page ? `\uFF0C\u5F53\u524D\u9875\u9762 ${r.page}` : "\uFF08\u4FDD\u7559\u5F53\u524D\u9875\u9762\uFF09"}`, `- \u8FD8\u539F mock\uFF1A${r.restored.length ? r.restored.join("\u3001") : "\u65E0"}`, `- \u7F51\u7EDC\u6A21\u62DF\uFF1A${r.networkRestored ? "\u5DF2\u8FD8\u539F\u4E3A\u6B63\u5E38\u7F51\u7EDC" : "\u65E0"}`, `- \u672C\u5730\u7F13\u5B58\uFF1A${r.storageCleared ? "\u5DF2\u6E05\u7A7A" : "\u4FDD\u7559"}`, `- \u7528\u4F8B\u4E0E\u5F02\u5E38\u8BB0\u5F55\uFF1A${r.recordsCleared ? "\u5DF2\u6E05\u7A7A" : "\u4FDD\u7559\uFF08\u9ED8\u8BA4\uFF09"}`].join("\n")
       },
       {
         name: "wxmp_capture_screenshot",

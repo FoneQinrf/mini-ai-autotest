@@ -2,11 +2,16 @@
 // 断言只针对渲染结果（两个框架的 Page.getData 都拿不到业务字段名）。
 const path = require('path')
 const { ChannelStuck, StepFail, Cancelled, sleep, checkAbort, reasonOf, norm, trim } = require('./automator')
+const { isRenderTarget } = require('./cdp')
 
 const NAV_METHODS = ['navigateTo', 'redirectTo', 'reLaunch', 'switchTab', 'navigateBack']
 const INPUT_TAG = /^(input|textarea)$/
 const COMMON = ['action', 'expectException', 'screenshot'] // 所有 action 都可带的字段
-const RANGES = { ms: [0, 30000], timeout: [100, 60000], settleMs: [0, 10000], times: [0, 1000000], delay: [0, 120000] }
+const RANGES = { ms: [0, 30000], timeout: [100, 60000], settleMs: [0, 10000], times: [0, 1000000], delay: [0, 120000], duration: [100, 10000], index: [0, 9999], distance: [1, 2000], x: [0, 100000], y: [0, 100000], latencyMs: [0, 60000], downloadKbps: [1, 1000000], uploadKbps: [1, 1000000] }
+const DIRECTIONS = ['up', 'down', 'left', 'right']
+const NET_MODES = ['online', 'offline', 'throttle', 'block']
+// 可带 text / index 定位的 action（selector 命中多个元素时用）
+const LOCATE = ['text', 'index']
 
 function assert(cond, msg) { if (!cond) throw new StepFail(msg) }
 const brief = (v, n = 300) => trim(typeof v === 'string' ? v : JSON.stringify(v), n)
@@ -29,15 +34,30 @@ const TYPES = {
 // 每个 action：required 必填；optional 可选；types 字段类型；oneOf 必须且只能提供一个
 const SPEC = {
   navigate: { required: [], optional: ['method', 'url'], types: { method: 'string', url: 'string' }, check: (s, at) => (s.method === 'navigateBack' || s.url !== undefined ? [] : [`${at}: navigate 除 navigateBack 外必须提供 url`]) },
-  tap: { required: ['selector'], optional: ['settleMs'], types: { selector: 'selector', settleMs: 'number' } },
-  input: { required: ['selector', 'value'], optional: [], types: { selector: 'selector', value: 'string' } },
-  switch: { required: ['selector'], optional: [], types: { selector: 'selector' } },
-  trigger: { required: ['selector'], optional: ['type', 'detail'], types: { selector: 'selector', type: 'string' } },
-  slide: { required: ['selector', 'value'], optional: [], types: { selector: 'selector', value: 'number' } },
+  tap: { required: ['selector'], optional: ['settleMs', ...LOCATE], types: { selector: 'selector', settleMs: 'number', text: 'string', index: 'int' } },
+  input: { required: ['selector', 'value'], optional: [...LOCATE], types: { selector: 'selector', value: 'string', text: 'string', index: 'int' } },
+  switch: { required: ['selector'], optional: [...LOCATE], types: { selector: 'selector', text: 'string', index: 'int' } },
+  trigger: { required: ['selector'], optional: ['type', 'detail', ...LOCATE], types: { selector: 'selector', type: 'string', text: 'string', index: 'int' } },
+  slide: { required: ['selector', 'value'], optional: [...LOCATE], types: { selector: 'selector', value: 'number', text: 'string', index: 'int' } },
+  longpress: { required: ['selector'], optional: ['duration', ...LOCATE], types: { selector: 'selector', duration: 'number', text: 'string', index: 'int' } },
+  swipe: { required: ['selector'], optional: ['direction', 'distance', 'duration', ...LOCATE], types: { selector: 'selector', direction: 'string', distance: 'number', duration: 'number', text: 'string', index: 'int' },
+    check: (s, at) => (s.direction !== undefined && !DIRECTIONS.includes(s.direction) ? [`${at}.direction: 只能是 ${DIRECTIONS.join(' / ')}`] : []) },
+  scroll: { required: [], optional: ['selector', 'x', 'y'], types: { selector: 'selector', x: 'number', y: 'number' } },
+  network: { required: ['mode'], optional: ['latencyMs', 'downloadKbps', 'uploadKbps', 'block'], types: { mode: 'string', latencyMs: 'number', downloadKbps: 'number', uploadKbps: 'number', block: 'array' },
+    check: (s, at) => {
+      if (!NET_MODES.includes(s.mode)) return [`${at}.mode: 只能是 ${NET_MODES.join(' / ')}`]
+      const errs = []
+      if (s.mode === 'throttle') { if (s.latencyMs === undefined && s.downloadKbps === undefined && s.uploadKbps === undefined) errs.push(`${at}: throttle 至少提供 latencyMs / downloadKbps / uploadKbps 之一`) }
+      else if (s.mode !== 'block') for (const k of ['latencyMs', 'downloadKbps', 'uploadKbps']) if (s[k] !== undefined) errs.push(`${at}.${k}: 只在 mode 为 throttle 时可用`)
+      if (s.mode === 'block' && !(Array.isArray(s.block) && s.block.length)) errs.push(`${at}.block: mode 为 block 时必填（要屏蔽的 URL 通配符数组，如 ["*/api/user"]）`)
+      else if (s.mode !== 'block' && s.block !== undefined) errs.push(`${at}.block: 只在 mode 为 block 时可用`)
+      return errs
+    } },
+  callVm: { required: ['selector', 'method'], optional: ['args'], types: { selector: 'selector', method: 'wxMethod', args: 'array' } },
   back: { required: [], optional: [] },
   wait: { required: ['ms'], optional: [], types: { ms: 'int' } },
-  waitFor: { required: ['selector'], optional: ['timeout', 'gone'], types: { selector: 'selector', timeout: 'int', gone: 'boolean' } },
-  assertText: { required: ['selector'], optional: ['contains', 'equals', 'matches', 'missing', 'notEmpty'], oneOf: ['contains', 'equals', 'matches', 'missing', 'notEmpty'], types: { selector: 'selector', contains: 'string', equals: 'string', missing: 'string', matches: 'regex', notEmpty: 'boolean' } },
+  waitFor: { required: ['selector'], optional: ['timeout', 'gone', ...LOCATE], types: { selector: 'selector', timeout: 'int', gone: 'boolean', text: 'string', index: 'int' } },
+  assertText: { required: ['selector'], optional: ['contains', 'equals', 'matches', 'missing', 'notEmpty', ...LOCATE], oneOf: ['contains', 'equals', 'matches', 'missing', 'notEmpty'], types: { selector: 'selector', contains: 'string', equals: 'string', missing: 'string', matches: 'regex', notEmpty: 'boolean', text: 'string', index: 'int' } },
   assertExists: { required: ['selector'], optional: [], types: { selector: 'selector' } },
   assertMissing: { required: ['selector'], optional: [], types: { selector: 'selector' } },
   assertPage: { required: ['path'], optional: [], types: { path: 'string' } },
@@ -98,6 +118,8 @@ async function shot(ctx, name) {
 
 // 页面变化后登记一次页面与元素清单，用于访问覆盖率
 async function visit(ctx) {
+  // 给当前页面的 setData 装计数（幂等，一次 callFunction 的开销）；每个步骤后都调，新出现的页面类型才会被装上
+  if (ctx.auto.installSetDataHook) await ctx.auto.installSetDataHook().catch(() => null)
   const p = await ctx.auto.top()
   if (p.pageId === ctx.lastPageId) return
   ctx.lastPageId = p.pageId
@@ -125,13 +147,32 @@ async function keysOf(auto, el) {
 
 // 取元素 + 校验标签 + 登记访问，再执行操作
 async function withElement(auto, ctx, s, tagRe, fn) {
-  const el = await auto.element(s.selector)
-  if (tagRe && !tagRe.test(el.tagName)) throw new StepFail(`${s.selector} 是 <${el.tagName}>，该 action 不适用`)
+  const el = await auto.locate(s.selector, { text: s.text, index: s.index })
+  if (tagRe && !tagRe.test(el.tagName || '')) throw new StepFail(`${auto.locateLabel(s.selector, s)} 是 <${el.tagName}>，该 action 不适用`)
   touch(ctx, el.path, await keysOf(auto, el))
   return fn(el)
 }
 
 const valueOf = (auto, el, name = 'value') => auto.send('Element.getProperties', { pageId: el.pageId, elementId: el.elementId, names: [name] }).then((r) => r.properties[0])
+
+// callVm：在小程序逻辑层里取组件实例并调用方法。
+// uni-app：业务组件是小程序自定义组件，selectComponent(sel).$vm 是它的 Vue 实例；
+// Taro(Vue3)：整个页面是一个自定义组件，业务组件不是小程序自定义组件，selectComponent 取不到（协议探测 G5）。
+// 返回值必须是可序列化的普通数据：含节点对象会让自动化通道卡死
+const CALL_VM_FN = `function (sel, method, args) {
+  function pack(v) { try { return v === undefined ? null : JSON.parse(JSON.stringify(v)) } catch (e) { return String(v) } }
+  var pages = getCurrentPages(); var p = pages[pages.length - 1]
+  var c = null
+  try { c = p.selectComponent(sel) } catch (e) {}
+  if (!c) return { unsupported: true }
+  var vm = c.$vm || c
+  if (typeof vm[method] !== 'function') return { error: '组件 ' + sel + ' 上没有方法 ' + method + '（可用方法: ' + Object.keys(vm).filter(function (k) { return typeof vm[k] === 'function' && !/^[_$]/.test(k) }).slice(0, 20).join(', ') + '）' }
+  try {
+    var r = vm[method].apply(vm, args || [])
+    if (r && typeof r.then === 'function') return r.then(function (v) { return { ok: true, result: pack(v), async: true } }, function (e) { return { error: '方法返回的 Promise 被拒绝: ' + String(e && e.message || e) } })
+    return { ok: true, result: pack(r) }
+  } catch (e) { return { error: '调用出错: ' + String(e && e.message || e) } }
+}`
 
 const HANDLERS = {
   async navigate(auto, ctx, s) {
@@ -141,8 +182,46 @@ const HANDLERS = {
     return { path: norm(p.path), query: p.query || {}, depth: (await auto.stack()).length }
   },
   async tap(auto, ctx, s) {
-    const navigated = await withElement(auto, ctx, s, null, (el) => auto.tap(s.selector, s.settleMs))
+    const navigated = await withElement(auto, ctx, s, null, (el) => auto.tapElement(el, s.settleMs))
     return { navigated, page: norm((await auto.top()).path) }
+  },
+  async longpress(auto, ctx, s) {
+    return withElement(auto, ctx, s, null, async (el) => {
+      const r = await auto.longpress(el, s.duration === undefined ? 700 : s.duration)
+      await auto.pause(400)
+      return r
+    })
+  },
+  async swipe(auto, ctx, s) {
+    return withElement(auto, ctx, s, null, async (el) => {
+      const g = await auto.swipe(el, { direction: s.direction, distance: s.distance, duration: s.duration })
+      await auto.pause(300)
+      return g
+    })
+  },
+  async scroll(auto, ctx, s) {
+    if (s.selector) return scrollView(ctx, s.selector, s.x, s.y)
+    await auto.send('App.callWxMethod', { method: 'pageScrollTo', args: [{ scrollTop: s.y === undefined ? 0 : s.y, ...(s.x !== undefined ? { scrollLeft: s.x } : {}), duration: 0 }] })
+    await auto.pause(500)
+    const v = await auto.callFunction(VIEWPORT_SCROLL_FN)
+    return { page: true, scrollTop: v && v.scrollTop, scrollLeft: v && v.scrollLeft }
+  },
+  async network(auto, ctx, s) {
+    if (!ctx.net) fail('网络模拟没有执行：缺少会话对象', '这是工具内部问题，请反馈给维护者')
+    return ctx.net.apply(s)
+  },
+  async callVm(auto, ctx, s) {
+    const deadline = Date.now() + (s.timeoutMs === undefined ? 8000 : s.timeoutMs)
+    let r
+    // 组件可能还没渲染完：在超时前轮询，避免页面切换瞬间误报「未找到组件实例」
+    for (;;) {
+      r = await auto.callFunction(CALL_VM_FN, [s.selector, s.method, s.args || []])
+      if (!r.unsupported || Date.now() >= deadline) break
+      await auto.pause(250)
+    }
+    if (r.unsupported) fail(`未找到组件实例 ${s.selector}（selectComponent 返回空）`, 'uni-app：selector 用组件在页面上的 class 或 id（如 ".box-host"）。Taro 不支持 callVm（页面是整体自定义组件，业务组件实例取不到），请改用 callFunction 访问页面实例（getCurrentPages().pop().$vm）')
+    assert(!r.error, r.error)
+    return { selector: s.selector, method: s.method, result: brief(r.result, 400), async: r.async || undefined }
   },
   async input(auto, ctx, s) {
     return withElement(auto, ctx, s, INPUT_TAG, async (el) => {
@@ -180,15 +259,15 @@ const HANDLERS = {
     const ms = s.timeout === undefined ? 8000 : s.timeout
     const t0 = Date.now()
     while (Date.now() - t0 < ms) {
-      const has = await auto.exists(s.selector)
-      if (s.gone ? !has : has) return { selector: s.selector, waitedMs: Date.now() - t0 }
+      const has = await auto.exists(s.selector, { text: s.text, index: s.index })
+      if (s.gone ? !has : has) return { selector: targetOf(s), waitedMs: Date.now() - t0 }
       await auto.pause(300)
     }
-    throw new StepFail(s.gone ? `元素 ${s.selector} 在 ${ms}ms 内仍存在` : `元素未出现: ${s.selector}（${ms}ms）`)
+    throw new StepFail(s.gone ? `元素 ${targetOf(s)} 在 ${ms}ms 内仍存在` : `元素未出现: ${targetOf(s)}（${ms}ms）`)
   },
 
   async assertText(auto, ctx, s) {
-    const text = await auto.textOf(s.selector)
+    const text = await auto.textOf(s.selector, { text: s.text, index: s.index })
     const actual = `实际「${trim(text, 120)}」`
     if (s.contains !== undefined) assert(text.indexOf(String(s.contains)) > -1, `期望包含「${s.contains}」，${actual}`)
     else if (s.missing !== undefined) assert(text.indexOf(String(s.missing)) === -1, `期望不包含「${s.missing}」，${actual}`)
@@ -228,7 +307,51 @@ const HANDLERS = {
 }
 Object.keys(HANDLERS).forEach((a) => { if (!SPEC[a]) throw new Error('缺少 ' + a + ' 的参数定义') })
 
-function targetOf(s) { return s.selector || s.path || s.url || s.method || s.name || s.key || s.fn || '' }
+// 步骤的 target 字段：带 text / index 的定位写成 selector[text~="…"][n]
+function targetOf(s) {
+  if (s.selector) return s.selector + (s.text !== undefined ? `[text~="${s.text}"]` : '') + (s.index !== undefined ? `[${s.index}]` : '')
+  return s.path || s.url || s.mode || s.method || s.name || s.key || s.fn || ''
+}
+
+// 带提示的步骤失败：runSteps 把 hint 写进结果，告诉使用者下一步怎么改
+const fail = (msg, hint) => { const e = new StepFail(msg); e.hint = hint; throw e }
+
+// scroll-view 内滚动：在小程序渲染层（页面 __pageframe__）里直接设置滚动位置。
+// 逻辑层的 scrollTo 与合成 touch 实测都不动 scroll-view（协议探测 G3），只能走浏览器级 CDP
+const TAG_MAP = { view: 'wx-view', text: 'wx-text', image: 'wx-image', button: 'wx-button', 'scroll-view': 'wx-scroll-view', swiper: 'wx-swiper', 'input': 'wx-input', textarea: 'wx-textarea', navigator: 'wx-navigator', form: 'wx-form' }
+const SCROLL_EXPR = (css, x, y) => `(function () {
+  var root = document.querySelector(${JSON.stringify(css)})
+  if (!root) return { missing: true }
+  var list = [root].concat([].slice.call(root.querySelectorAll('*')))
+  var hit = 0, max = 0, top = 0, left = 0
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    var vs = e.scrollHeight > e.clientHeight + 1, hs = e.scrollWidth > e.clientWidth + 1
+    if (!vs && !hs) continue
+    if (vs) { e.scrollTop = ${Number(y) || 0}; hit++; max = Math.max(max, e.scrollHeight - e.clientHeight); top = Math.max(top, e.scrollTop) }
+    if (hs) { e.scrollLeft = ${Number(x) || 0}; hit++; left = Math.max(left, e.scrollLeft) }
+  }
+  return { missing: false, hit: hit, maxScrollTop: max, scrollTop: top, scrollLeft: left }
+})()`
+async function scrollView(ctx, selector, x, y) {
+  if (!ctx.net) fail('scroll-view 滚动没有执行：缺少网络/调试端口的会话对象', '这是工具内部问题，请反馈给维护者')
+  let cdp
+  try { cdp = await ctx.net.debug() } catch (e) { fail('scroll-view 滚动依赖开发者工具的远程调试端口', `${e.message}。页面级滚动请去掉 selector（scroll {y}）`) }
+  const css = TAG_MAP[selector] || selector
+  const pagePath = norm((await ctx.auto.top()).path)
+  const fr = (await cdp.targets()).find((t) => isRenderTarget(t, pagePath))
+  if (!fr) fail(`调试端口里没找到页面 ${pagePath} 的渲染层目标（__pageframe__）`, '页面可能还在加载，先加一步 wait 后重试')
+  const sid = await cdp.attach(fr.targetId)
+  try {
+    const r = await cdp.evaluate(sid, SCROLL_EXPR(css, x, y))
+    if (r.missing) fail(`渲染层里没有 ${selector} 对应的节点`, 'scroll 的 selector 要指向 scroll-view 本身（#id 或 .class）')
+    if (!r.hit) fail(`${selector} 不是可滚动区域（内容没有超出容器）`, '确认 scroll-view 内的内容高度超过容器高度')
+    return { via: 'cdp', hit: r.hit, maxScrollTop: r.maxScrollTop, scrollTop: r.scrollTop, scrollLeft: r.scrollLeft }
+  } finally { await cdp.detach(sid) }
+}
+
+// 页面级滚动位置：问视图口
+const VIEWPORT_SCROLL_FN = 'function () { return new Promise(function (res) { wx.createSelectorQuery().selectViewport().scrollOffset(function (r) { res({ scrollTop: r.scrollTop, scrollLeft: r.scrollLeft }) }).exec() }) }'
 
 // 把小程序内钩子攒的异常取出来放进错误队列（异步异常只能从这里拿）
 async function flushHooks(auto) {
@@ -249,6 +372,8 @@ async function runSteps(auto, ctx, steps, opts = {}) {
   if (errs.length) throw new Error('步骤参数有误，未执行任何步骤：\n' + errs.map((e) => '- ' + e).join('\n'))
   const signal = ctx.signal || null
   const out = []
+  // setData 计数：装了钩子才有；没装（比如通道刚恢复）就是 null
+  const sd0 = await auto.setDataStat(true).catch(() => null)
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i]
     const t0 = Date.now()
@@ -266,6 +391,7 @@ async function runSteps(auto, ctx, steps, opts = {}) {
       if (e instanceof ChannelStuck) { r.status = 'ERROR'; r.message = '通道卡死: ' + e.message; r.hint = '需要 wxmp_attach_project 重新开会话，然后从头执行用例' }
       else if (e instanceof Cancelled) cancelled = true
       else if (/no such element|not found|未出现|不存在/i.test(e.message)) r.hint = '用 wxmp_inspect_page 查看当前页面的可用选择器；接口返回后才渲染的节点前面加 waitFor'
+      if (e.hint) r.hint = e.hint
     }
     await sleep(200)
     await visit(ctx).catch(() => null)
@@ -281,6 +407,17 @@ async function runSteps(auto, ctx, steps, opts = {}) {
     out.push(r)
     if (opts.onProgress) await opts.onProgress(i + 1, steps.length, r).catch(() => null)
     if (r.status === 'ERROR' || (r.status !== 'PASS' && opts.stopOnFail)) break
+  }
+  if (opts.stat) {
+    const sd1 = sd0 ? await auto.setDataStat().catch(() => null) : null
+    if (sd1) {
+      // maxSeq 是历史上最大载荷出现时的调用序号：落在本次区间内才算本次的
+      opts.stat.setData = {
+        calls: sd1.n - sd0.n, bytes: sd1.bytes - sd0.bytes, maxBytes: sd1.maxSeq > sd0.n && sd1.maxSeq <= sd1.n ? sd1.max : 0,
+        // 首页挂载发生在钩子安装之前，统计不到；用例里带 navigate 的，跳转后新页面的挂载是完整的
+        partial: !steps.some((s) => s.action === 'navigate')
+      }
+    }
   }
   return out
 }
