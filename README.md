@@ -10,7 +10,7 @@
 packages/
   mcp/
     wechat-minigame-autotest/      微信小游戏测试 MCP（npm 包同名，44 个工具）
-    wechat-miniprogram-autotest/   微信小程序测试 MCP（npm 包同名，13 个工具）
+    wechat-miniprogram-autotest/   微信小程序测试 MCP（npm 包同名，17 个工具）
   skills/
     wechat-minigame-autotest/      小游戏测试 skill：SKILL.md + reference/
     wechat-miniprogram-autotest/   小程序测试 skill：SKILL.md + reference/

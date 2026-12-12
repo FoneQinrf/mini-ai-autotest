@@ -91,7 +91,7 @@ const stepRows = (r) => r.steps.filter((s) => s.status !== 'PASS').map(row)
     check(mid && mid.files.every((f) => /^(src\/)/.test(f.file)) && !mid.files.some((f) => /node_modules|dist\//.test(f.file)), '只列业务源码（src/ 下，不含依赖与产物）')
     const idle = ['form', 'list', 'detail'].map((p) => js && js.files.find((f) => f.file === `src/pages/${p}/index.vue`))
     check(idle.every((f) => f && f.functions.covered === 0 && f.lines.pct < 100), `没访问过的页面函数覆盖为 0（${idle.map((f) => (f ? f.functions.covered + '/' + f.functions.total + ' fn，行 ' + f.lines.pct + '%' : '缺')).join('；')}）`)
-    check(js && ['html', 'lcov', 'json'].every((k) => fs.existsSync(path.join(__dirname, 'artifacts', js.artifacts[k]))), 'istanbul HTML / lcov / coverage-final.json 已生成')
+    check(js && ['html', 'lcov', 'json'].every((k) => fs.existsSync(path.join(project, '.wx-autotest', js.artifacts[k]))), 'istanbul HTML / lcov / coverage-final.json 已生成')
   }
 
   const r2 = data(await call('wxmp_run_steps', { title: '表单交互', steps: [

@@ -17,6 +17,10 @@
 | `wxmp_generate_report` | 单文件 HTML + JUnit，可重复生成 | ✎ |
 | `wxmp_reset_session` | 还原 mock、回首页 | ✎ |
 | `wxmp_capture_screenshot` | 截图，返回文件路径 | ✓ |
+| `wxmp_test_page` | 单页测试：mock → 重新打开页面 → 执行步骤 → 该页的 JS 行覆盖率 | ✎ |
+| `wxmp_check_perf` | 页面性能检查：`setData` 次数 / 数据量、路由与首屏耗时，对比基线或阈值 | ✎ |
+| `wxmp_explore_pages` | 自动点击遍历页面，把不报错的路径生成为场景文件 | ✎ |
+| `wxmp_fuzz_form` | 表单 fuzz：向输入框填入超长 / 特殊字符 / 空值等，检查是否抛异常 | ✎ |
 | `wxmp_close_project` | 关闭项目并等端口释放 | ✎ |
 
 ## 各工具参数
@@ -215,6 +219,69 @@ fullPage 注意事项：
 - `.pen`：图层名是 `#id` 或 `.class` 时按选择器对应到页面元素；否则按图层文本对应到页面上文本相同的元素。逐层比对位置、尺寸、文本、字体颜色与字号。返回 `score`（0–100：位置尺寸 60% + 文本 25% + 字体样式 15%）、逐层结果 `rows` 和未对应的图层 `unmatched`。
 - 图片：把设计图缩放到截图宽度后做像素差异，返回 `diffRatio`、差异区域和差异图路径。状态栏、导航栏和字体渲染与设计稿不同，结果只作参考。
 - 元素位置通过开发者工具远程调试端口量取，需要以 `--remote-debugging-port=9222` 启动开发者工具。先让小程序停在设计稿对应的页面。
+
+### `wxmp_test_page` 单页测试
+
+| 参数 | 说明 |
+|---|---|
+| `page` | 页面路径，可带 query，如 `pages/detail/index?id=42`（必填） |
+| `mocks` | 接口 mock 数组，每项 `{method?, url?, result\|reject\|function, delay?}`。`url` 是地址子串，同一 `method` 可按 `url` 配多条；不匹配的请求会被拒绝 |
+| `steps` | 打开页面后执行的步骤，写法同 `wxmp_run_steps`，可省略 |
+| `restoreMocks` | 结束后恢复本工具设置的 mock，默认 true |
+| `timeoutMs` | 总超时，默认 300000 |
+
+页面总是用 `reLaunch` 重新打开（`switchTab` 切到当前所在的 tab 页不会重新打开）。返回步骤结果、`mocked`、`mockCalls`（各 API 的调用次数）、`jsCoverage`（`files` 逐文件行 / 分支 / 函数与未覆盖行、`totals`、`shared`）。
+
+- 页面 JS 行覆盖率需要 `wxmp_attach_project {coverage: true}`，否则 `jsCoverage` 为空、`coverageError` 说明原因。
+- 只统计打开该页期间执行的代码；页面目录下的源文件计入，共享代码（utils、store 等）只给出文件数和覆盖行数。
+- 代码在本会话里执行过时，分支数可能偏少。
+
+### `wxmp_check_perf` 性能检查
+
+| 参数 | 说明 |
+|---|---|
+| `page` | 页面路径，默认入口页 |
+| `repeats` | 重复打开次数，取中位数，默认 3（会先预热打开一次，不计入） |
+| `baseline` | 基线文件路径，默认 `<产物目录>/perf-baseline.json` |
+| `updateBaseline` | 用本次结果更新该页面的基线，默认 false |
+| `tolerance` | 允许比基线高出百分比，默认 20 |
+| `thresholds` | 绝对上限：`setDataCalls`、`setDataBytes`、`setDataMaxBytes`、`routeMs`、`firstRenderMs`、`firstScreenMs`，优先于基线 |
+
+每项结果为 通过 / 超标 / `no-baseline`（没有基线也没有阈值）/ `n/a`（模拟器没取到）。有超标时 `ok: false`，`failed` 列出超标项。
+
+- 首屏时间、路由耗时来自 `wx.getPerformance()`，基础库不支持或没有对应条目时为 `n/a`。
+- 启动耗时不统计（模拟器里取不到 `appLaunch` 条目）。
+- 耗时数值受模拟器与机器负载影响，适合与自己录入的基线比较，不要当作真机性能。
+
+### `wxmp_explore_pages` 页面遍历
+
+| 参数 | 说明 |
+|---|---|
+| `pages` | 出发页面，默认入口页 |
+| `maxDepth` | 最多点几层，默认 2 |
+| `maxPaths` | 最多执行多少条路径，默认 80；超出后停止，`truncated: true` |
+| `tags` | 要点击的标签，默认 `button / navigator / image / switch / picker` |
+| `skip` | 正则：选择器或文本命中的元素不点。默认跳过支付、删除、退出登录、分享、授权、上传、下单等 |
+| `file` | 场景文件输出路径，默认 `<产物目录>/scenarios/explore-<时间戳>.json` |
+| `timeoutMs` | 遍历总时限，默认 900000 |
+
+从出发页开始，逐个点击可点击元素；点击后发生跳转的，在新页面继续点下一层。返回 `cases`（可用的路径）、`failures`（报错的路径，带异常和源码行）、`pageErrors`（打开就报错的页面）、`skipped`、`truncated`。
+
+- 只有全部不报错的路径才写进场景文件，格式同 `wxmp_run_scenario`。生成的用例只有操作和「停留在目标页面」的断言，业务断言需要手工补充。
+- 遍历会真实点击元素，支付、删除等操作靠默认 `skip` 规则避开，有其它敏感操作时先用 `skip` 排除。
+- 依赖接口的页面不 mock 会因 `request:fail` 记为报错，遍历前先用 `wxmp_run_steps` 设置 mock。
+
+### `wxmp_fuzz_form` 表单 fuzz
+
+| 参数 | 说明 |
+|---|---|
+| `page` | 表单页路径，可带 query（必填） |
+| `fields` | 输入框选择器，默认自动找出页面上的 input / textarea |
+| `submit` | 提交按钮选择器，默认找文本含「提交 / 保存」的按钮；`false` 不点提交 |
+| `payloads` | 自定义输入值列表（最多 30 个），替换默认的 10 种 |
+| `timeoutMs` | 每种输入的总超时，默认 300000 |
+
+每种输入单独跑一轮：重新打开页面 → 在一个输入框输入 → 点击提交。只检查页面是否抛异常、步骤能否执行；输入是否被正确处理（校验提示、保存结果）需要另写断言。页面上没有输入框时报错。
 
 ## 环境变量
 

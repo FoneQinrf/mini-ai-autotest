@@ -81,7 +81,8 @@ function validateStep(s, i) {
   const fields = [...spec.required, ...spec.optional]
   const allowed = [...COMMON, ...fields]
   for (const k of Object.keys(s)) if (!allowed.includes(k)) errs.push(`${at}.${k}: ${s.action} 不支持该字段（可用字段: ${[...COMMON, ...fields].filter((k) => k !== 'action').join(', ') || '无'}）`)
-  for (const k of spec.required) if (s[k] === undefined || s[k] === '') errs.push(`${at}.${k}: ${s.action} 必填`)
+  // input 的 value 允许为空字符串（fuzz 要测空值）
+  for (const k of spec.required) if (s[k] === undefined || (s[k] === '' && !(s.action === 'input' && k === 'value'))) errs.push(`${at}.${k}: ${s.action} 必填`)
   if (spec.oneOf) {
     const hit = spec.oneOf.filter((k) => s[k] !== undefined)
     if (hit.length !== 1) errs.push(`${at}: ${s.action} 必须且只能提供 ${spec.oneOf.join(' / ')} 之一${hit.length ? '' : '（不带比较条件会被判为参数错误，不会静默通过）'}`)

@@ -49982,7 +49982,7 @@ var require_steps = __commonJS({
       const fields = [...spec.required, ...spec.optional];
       const allowed = [...COMMON, ...fields];
       for (const k of Object.keys(s)) if (!allowed.includes(k)) errs.push(`${at}.${k}: ${s.action} \u4E0D\u652F\u6301\u8BE5\u5B57\u6BB5\uFF08\u53EF\u7528\u5B57\u6BB5: ${[...COMMON, ...fields].filter((k2) => k2 !== "action").join(", ") || "\u65E0"}\uFF09`);
-      for (const k of spec.required) if (s[k] === void 0 || s[k] === "") errs.push(`${at}.${k}: ${s.action} \u5FC5\u586B`);
+      for (const k of spec.required) if (s[k] === void 0 || s[k] === "" && !(s.action === "input" && k === "value")) errs.push(`${at}.${k}: ${s.action} \u5FC5\u586B`);
       if (spec.oneOf) {
         const hit = spec.oneOf.filter((k) => s[k] !== void 0);
         if (hit.length !== 1) errs.push(`${at}: ${s.action} \u5FC5\u987B\u4E14\u53EA\u80FD\u63D0\u4F9B ${spec.oneOf.join(" / ")} \u4E4B\u4E00${hit.length ? "" : "\uFF08\u4E0D\u5E26\u6BD4\u8F83\u6761\u4EF6\u4F1A\u88AB\u5224\u4E3A\u53C2\u6570\u9519\u8BEF\uFF0C\u4E0D\u4F1A\u9759\u9ED8\u901A\u8FC7\uFF09"}`);
@@ -74762,7 +74762,8 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
       }
       _on(d) {
         let m;
-        try {
+        if (typeof d !== "string") m = d;
+        else try {
           m = JSON.parse(d);
         } catch (e) {
           return;
@@ -74914,6 +74915,7 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
         const { result } = await this.send("Profiler.takePreciseCoverage", {}, sid);
         const scripts = this.scripts.get(sid);
         for (const r of result) {
+          if (this.win) this.win.set(sid + "|" + r.scriptId, this.win.has(sid + "|" + r.scriptId) ? mergeFns(this.win.get(sid + "|" + r.scriptId), r.functions) : r.functions);
           const prev = this.raw.find((x) => x.sessionId === sid && x.scriptId === r.scriptId);
           if (prev) {
             prev.functions = mergeFns(prev.functions, r.functions);
@@ -74930,6 +74932,27 @@ open -a wechatwebdevtools --args --remote-debugging-port=${port}
           if (source != null) this.raw.push({ scriptId: id, url: meta.url, sessionId: sid, sourceMapURL: meta.sourceMapURL, source, functions: [] });
         }
         return true;
+      }
+      // 单页统计窗口：openWindow 到 closeWindow 之间新执行的代码。先把窗口开始前攒下的计数取走，
+      // 之后每次取数的增量都记到窗口里；结束时带上「一次都没执行过」的脚本（整段 0 次），页面没打开过才是 0
+      async openWindow() {
+        await this.snapshot().catch(() => null);
+        if (this.logic) {
+          await this.send("Profiler.stopPreciseCoverage", {}, this.logic).catch(() => null);
+          await this.send("Profiler.startPreciseCoverage", START, this.logic).catch(() => null);
+        }
+        this.win = /* @__PURE__ */ new Map();
+      }
+      async closeWindow() {
+        const win = this.win;
+        if (!this.logic) {
+          this.win = null;
+          return [];
+        }
+        const sid = this.logic;
+        await this.snapshot().catch(() => null);
+        this.win = null;
+        return this.raw.filter((e) => inlineMap(e.sourceMapURL)).map((e) => ({ ...e, functions: win.get(e.sessionId + "|" + e.scriptId) || [] }));
       }
       async collect({ srcRoot, mpRoot, artifactsDir, mapFileFor }) {
         await this.snapshot();
@@ -75589,6 +75612,142 @@ var require_design = __commonJS({
   }
 });
 
+// lib/pagekit.js
+var require_pagekit = __commonJS({
+  "lib/pagekit.js"(exports2, module2) {
+    var fs = require("fs");
+    var path = require("path");
+    function pageUrl(input) {
+      const s = String(input || "").replace(/^\/+/, "");
+      return { page: s.split("?")[0], url: "/" + s };
+    }
+    function mockSteps(mocks) {
+      const out = [];
+      const byMethod = /* @__PURE__ */ new Map();
+      for (const m of mocks || []) {
+        const method = m.method || "request";
+        if (m.url === void 0) {
+          out.push({ action: "mock", method, ...m.function !== void 0 ? { function: m.function } : m.reject !== void 0 ? { reject: m.reject } : { result: m.result } });
+          continue;
+        }
+        if (!byMethod.has(method)) byMethod.set(method, []);
+        byMethod.get(method).push(m);
+      }
+      for (const [method, list] of byMethod) {
+        const rules = list.map((m) => {
+          const delay = Number(m.delay) || 0;
+          let body;
+          if (m.function !== void 0) body = `return (${m.function}).call(this, opt)`;
+          else if (m.reject !== void 0) body = "return Promise.reject(" + JSON.stringify(m.reject) + ")";
+          else if (delay) body = `return new Promise(function (r) { setTimeout(function () { r(${JSON.stringify(m.result)}) }, ${delay}) })`;
+          else body = "return " + JSON.stringify(m.result);
+          return `{ url: ${JSON.stringify(m.url)}, run: function (opt) { ${body} } }`;
+        });
+        out.push({
+          action: "mock",
+          method,
+          function: `function (opt) {
+  var u = String((opt && opt.url) || '')
+  var rules = [${rules.join(", ")}]
+  for (var i = 0; i < rules.length; i++) if (u.indexOf(rules[i].url) !== -1) return rules[i].run(opt)
+  return Promise.reject({ errMsg: 'request:fail mock \u672A\u5339\u914D\u7684\u5730\u5740 ' + u })
+}`
+        });
+      }
+      return out;
+    }
+    var PERF_FN = `function (page) {
+  var es = wx.getPerformance().getEntries(), by = {}
+  for (var i = es.length - 1; i >= 0; i--) { var e = es[i]; if (e.path === page && by[e.name] === undefined) by[e.name] = e }
+  var route = by.route, fr = by.firstRender, fcp = by.firstContentfulPaint || by.firstPaint
+  return {
+    routeMs: route ? Math.round(route.duration) : null,
+    firstRenderMs: fr ? Math.round(fr.duration) : null,
+    firstScreenMs: route && fcp ? Math.round(fcp.startTime - route.startTime) : null
+  }
+}`;
+    var METRICS = [
+      { key: "setDataCalls", name: "setData \u8C03\u7528\u6B21\u6570", unit: "\u6B21", from: (r) => r.setData && r.setData.calls },
+      { key: "setDataBytes", name: "setData \u6570\u636E\u91CF", unit: "bytes", from: (r) => r.setData && r.setData.bytes },
+      { key: "setDataMaxBytes", name: "\u5355\u6B21 setData \u6700\u5927\u6570\u636E\u91CF", unit: "bytes", from: (r) => r.setData && r.setData.maxBytes },
+      { key: "routeMs", name: "\u9875\u9762\u8DEF\u7531\u8017\u65F6", unit: "ms", from: (r) => r.perf && r.perf.routeMs },
+      { key: "firstRenderMs", name: "\u9996\u6B21\u6E32\u67D3\u8017\u65F6", unit: "ms", from: (r) => r.perf && r.perf.firstRenderMs },
+      { key: "firstScreenMs", name: "\u9996\u5C4F\u65F6\u95F4", unit: "ms", from: (r) => r.perf && r.perf.firstScreenMs }
+    ];
+    var median = (list) => {
+      const v = list.filter((x) => typeof x === "number").sort((a, b) => a - b);
+      return v.length ? v[Math.floor((v.length - 1) / 2)] : null;
+    };
+    function readBaseline(file) {
+      try {
+        return JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+      } catch (e) {
+        return null;
+      }
+    }
+    function writeBaseline(file, page, metrics) {
+      const prev = readBaseline(file);
+      const data = { version: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), pages: { ...prev && prev.pages || {}, [page]: metrics } };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(data, null, 2));
+      return data;
+    }
+    function judge(runs, base, thresholds, tolerance) {
+      return METRICS.map((m) => {
+        const values = runs.map((r) => m.from(r));
+        const med = median(values);
+        const own = thresholds && thresholds[m.key];
+        const b = base && typeof base[m.key] === "number" ? base[m.key] : null;
+        const limit = typeof own === "number" ? own : b === null ? null : Math.round(b * (1 + tolerance / 100));
+        return {
+          key: m.key,
+          name: m.name,
+          unit: m.unit,
+          values,
+          median: med,
+          baseline: b,
+          limit,
+          status: med === null ? "n/a" : limit === null ? "no-baseline" : med > limit ? "FAIL" : "PASS"
+        };
+      });
+    }
+    function locateStep(action, elements, el, extra) {
+      const same = elements.filter((x) => x.selector === el.selector);
+      const base = { action, selector: el.selector };
+      if (same.length === 1) return { ...base, ...extra };
+      if (el.text) return { ...base, text: el.text, ...extra };
+      return { ...base, index: Math.max(0, same.indexOf(el)), ...extra };
+    }
+    var stepLabel = (s) => s.selector + (s.text !== void 0 ? `[text~="${s.text}"]` : "") + (s.index !== void 0 ? `[${s.index}]` : "");
+    var DEFAULT_TAGS = ["button", "navigator", "image", "switch", "picker"];
+    var DEFAULT_SKIP = "\u652F\u4ED8|\u4ED8\u6B3E|\u5220\u9664|\u6CE8\u9500|\u9000\u51FA\u767B\u5F55|\u5206\u4EAB|\u6388\u6743|\u4E0A\u4F20|\u53D1\u5E03|\u4E0B\u5355|\u8D2D\u4E70";
+    function pickSubmit(elements) {
+      const hit = elements.find((e) => e.tag === "button" && e.selector && /提交|保存|确定|注册|登录|发送/.test(e.text || ""));
+      return hit ? locateStep("tap", elements, hit) : null;
+    }
+    var DEFAULT_PAYLOADS = [
+      { name: "\u8D85\u957F\u6587\u672C\uFF083000 \u5B57\uFF09", value: "\u6D4B".repeat(3e3) },
+      { name: "\u7279\u6B8A\u5B57\u7B26", value: "<>\"'&${{}}();\n	\0\u{1F600} \xE9 <script>alert(1)</script>" },
+      { name: "\u7A7A\u503C", value: "" },
+      { name: "\u7EAF\u7A7A\u767D", value: "   " },
+      { name: "\u6570\u503C\u8FB9\u754C", value: "0" },
+      { name: "\u8D1F\u6570\u4E0E\u6781\u5927\u503C", value: "-9999999999999999999999" },
+      { name: "\u65E5\u671F\u8FB9\u754C", value: "0000-00-00" },
+      { name: "SQL \u4E0E\u8DEF\u5F84", value: "' OR 1=1-- ../../etc/passwd" },
+      { name: "\u4E0D\u53EF\u89C1\u5B57\u7B26\u4E0E\u4EE3\u7406\u5BF9", value: "\u200B\u202Eabc\uD800" },
+      { name: "emoji \u4E0E\u591A\u5B57\u8282", value: "\u{1F600}\u{1F1E8}\u{1F1F3}\u{1F44D} \u3053\u3093\u306B\u3061\u306F" }
+    ];
+    function detailOf(step) {
+      try {
+        return typeof step.detail === "string" ? JSON.parse(step.detail) : step.detail || {};
+      } catch (e) {
+        return {};
+      }
+    }
+    module2.exports = { pageUrl, mockSteps, PERF_FN, METRICS, median, readBaseline, writeBaseline, judge, locateStep, stepLabel, DEFAULT_TAGS, DEFAULT_SKIP, pickSubmit, DEFAULT_PAYLOADS, detailOf };
+  }
+});
+
 // server.js
 var require_server3 = __commonJS({
   "server.js"(exports2, module2) {
@@ -75610,8 +75769,10 @@ var require_server3 = __commonJS({
     var { loadScenario, compile } = require_scenario();
     var behavior = require_behavior();
     var design = require_design();
+    var kit = require_pagekit();
+    var { toCoverage, summarize } = require_jscov();
     var SERVER_NAME = "wechat-miniprogram-autotest-mcp-server";
-    var SERVER_VERSION = "0.6.0";
+    var SERVER_VERSION = "0.7.0";
     var CLI = process.env.WECHAT_DEVTOOLS_CLI || "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
     var DEFAULT_PORT = 9420;
     var DEFAULT_DEBUG_PORT = 9222;
@@ -76137,6 +76298,37 @@ ${JSON.stringify(r.element, null, 1)}`;
       return lines.join("\n");
     };
     var shrinkDesign = (r) => r.rows ? { ...r, rows: r.rows.slice(0, 30).map((x) => ({ layer: x.layer, dx: x.dx, dy: x.dy, ok: x.ok, text: x.text && x.text.ok ? void 0 : x.text })), unmatched: r.unmatched.slice(0, 30) } : r;
+    var MOCK_ITEM = z.object({
+      method: STR.optional().describe("wx API \u65B9\u6CD5\u540D\uFF0C\u4E0D\u5E26 wx. \u524D\u7F00\uFF0C\u9ED8\u8BA4 request"),
+      url: STR.optional().describe("\u8BF7\u6C42\u5730\u5740\u5305\u542B\u8BE5\u5B50\u4E32\u65F6\u624D\u751F\u6548\uFF08\u4EC5\u5BF9\u5E26 url \u53C2\u6570\u7684 API \u6709\u610F\u4E49\uFF09\u3002\u4E0D\u5339\u914D\u7684\u8BF7\u6C42\u4F1A\u88AB\u62D2\u7EDD"),
+      result: z.unknown().optional().describe("\u56FA\u5B9A\u8FD4\u56DE\u503C\uFF0C\u5982 {statusCode: 200, data: {...}}"),
+      reject: z.unknown().optional().describe('\u8BA9 API \u5931\u8D25\u7684\u8FD4\u56DE\u503C\uFF0C\u5982 {errMsg: "request:fail"}'),
+      function: STR.optional().describe("\u8FD4\u56DE\u503C\u7684\u51FD\u6570\u5B57\u7B26\u4E32 (opt) => {...}\uFF0Copt \u662F\u8C03\u7528\u53C2\u6570\uFF08\u4EFB\u610F\u4EE3\u7801\u6267\u884C\uFF0C\u53EA\u5BF9\u53EF\u4FE1\u4EE3\u7801\u4F7F\u7528\uFF09"),
+      delay: N.optional().describe("\u8FD4\u56DE\u524D\u7684\u5EF6\u8FDF\u6BEB\u79D2\uFF0C\u9ED8\u8BA4 0\uFF1B\u53EA\u5BF9 result \u751F\u6548")
+    }).refine((m) => [m.result, m.reject, m.function].filter((v) => v !== void 0).length === 1, { message: "result / reject / function \u5FC5\u987B\u4E14\u53EA\u80FD\u63D0\u4F9B\u4E00\u4E2A" });
+    var MOCKS = z.array(MOCK_ITEM).max(20).optional().describe("\u63A5\u53E3 mock\uFF1A\u6267\u884C\u524D\u751F\u6548\uFF0C\u7ED3\u675F\u540E\u6062\u590D\uFF08\u53EA\u6062\u590D\u672C\u5DE5\u5177\u8BBE\u7F6E\u7684\uFF09");
+    var navStep = (page) => ({ action: "navigate", method: "reLaunch", url: "/" + page });
+    async function pageJsCoverage(entries, page) {
+      const cov = await toCoverage(entries, async (e) => e.source, { srcRoot: S.srcRoot, mpRoot: S.mpRoot, mapFileFor: (f) => S.mapper.mapFileFor(f) });
+      const s = summarize(cov.final, cov.lineMap, S.srcRoot, S.mpRoot);
+      const mine = (f) => {
+        const rel = f.file.replace(/^src\//, "");
+        return rel === page || rel.startsWith(page + ".") || rel.startsWith(page + "/");
+      };
+      const files = s.files.filter((f) => mine(f));
+      const shared = s.files.filter((f) => !mine(f));
+      const sum = (list, k) => ({ covered: list.reduce((n, f) => n + f[k].covered, 0), total: list.reduce((n, f) => n + f[k].total, 0) });
+      const totals = Object.fromEntries(["lines", "branches", "functions"].map((k) => {
+        const t = sum(files, k);
+        return [k, { ...t, pct: t.total ? Math.round(100 * t.covered / t.total) : 100 }];
+      }));
+      return {
+        files: files.map((f) => ({ file: f.file, lines: f.lines, branches: f.branches, functions: f.functions, uncoveredLines: f.uncoveredLines })),
+        totals,
+        shared: { files: shared.length, linesCovered: shared.reduce((n, f) => n + f.lines.covered, 0) },
+        note: "\u53EA\u7EDF\u8BA1\u6253\u5F00\u8BE5\u9875\u9762\uFF08\u542B steps\uFF09\u671F\u95F4\u65B0\u6267\u884C\u7684\u4EE3\u7801\uFF1B\u9875\u9762\u76EE\u5F55\u4E0B\u7684\u6E90\u6587\u4EF6\u8BA1\u5165\u8986\u76D6\u7387\uFF0C\u5171\u4EAB\u4EE3\u7801\uFF08utils\u3001store \u7B49\uFF09\u65E0\u6CD5\u5F52\u5C5E\u5230\u5355\u4E2A\u9875\u9762\uFF0C\u53EA\u7ED9\u51FA\u6587\u4EF6\u6570\u4E0E\u8986\u76D6\u884C\u6570\uFF1B\u4EE3\u7801\u5728\u672C\u4F1A\u8BDD\u91CC\u6267\u884C\u8FC7\u65F6\uFF0C\u5206\u652F\u6570\u53EF\u80FD\u504F\u5C11"
+      };
+    }
     async function runCase({ title, steps, input, stopOnFail, timeoutMs, rerun, isolation }, extra) {
       ensure();
       const ctx = ctxOf();
@@ -76742,6 +76934,350 @@ ${JSON.stringify(r.element, null, 1)}`;
           }
         },
         markdown: (r) => r.segments ? `\u6574\u9875\u957F\u622A\u56FE\u5DF2\u4FDD\u5B58\uFF1A${r.file}\uFF08${r.width}\xD7${r.height}\uFF0C${r.segments} \u6BB5\u62FC\u63A5\uFF0C\u9875\u9762\u603B\u9AD8 ${r.scrollHeight}px\uFF09` : `\u622A\u56FE\u5DF2\u4FDD\u5B58\uFF1A${r.file}\uFF08\u4EA7\u7269\u76EE\u5F55\u4E0B\uFF09`
+      },
+      {
+        name: "wxmp_test_page",
+        title: "\u5355\u9875\u6D4B\u8BD5\uFF08mock + \u9875\u9762 JS \u884C\u8986\u76D6\u7387\uFF09",
+        description: "\u53EA\u6D4B\u4E00\u4E2A\u9875\u9762\uFF1A\u5148\u8BBE\u7F6E\u63A5\u53E3 mock\uFF0C\u6253\u5F00\u8BE5\u9875\u9762\uFF0C\u6267\u884C\u7ED9\u5B9A\u7684\u6B65\u9AA4\uFF0C\u6700\u540E\u7ED9\u51FA\u8BE5\u9875\u9762\u7684 JS \u884C\u8986\u76D6\u7387\uFF08\u53EA\u7EDF\u8BA1\u6253\u5F00\u8BE5\u9875\u671F\u95F4\u65B0\u6267\u884C\u7684\u4EE3\u7801\uFF0C\u6309\u9875\u9762\u76EE\u5F55\u4E0B\u7684\u6E90\u6587\u4EF6\u5F52\u5C5E\uFF1B\u5171\u4EAB\u4EE3\u7801\u4E0D\u5F52\u5230\u9875\u9762\uFF09\u3002mock \u5728\u6267\u884C\u524D\u751F\u6548\u3001\u7ED3\u675F\u540E\u6062\u590D\uFF08\u53EA\u6062\u590D\u672C\u5DE5\u5177\u8BBE\u7F6E\u7684\uFF0C\u4F1A\u8BDD\u91CC\u539F\u6709\u7684 mock \u4FDD\u7559\uFF09\u3002\u9875\u9762 JS \u884C\u8986\u76D6\u7387\u9700\u8981 wxmp_attach_project \u4F20 coverage: true\uFF0C\u5426\u5219\u7ED3\u679C\u91CC jsCoverage \u4E3A\u7A7A\u5E76\u8BF4\u660E\u539F\u56E0\u3002\u6B65\u9AA4\u5199\u6CD5\u4E0E wxmp_run_steps \u76F8\u540C\u3002",
+        annotations: RW(),
+        input: {
+          page: z.string().min(1).describe('\u9875\u9762\u8DEF\u5F84\uFF0C\u53EF\u5E26 query\uFF0C\u5982 "pages/list/index" \u6216 "pages/detail/index?id=42"'),
+          mocks: MOCKS,
+          steps: z.array(z.looseObject({ action: z.string().min(1) })).max(MAX_STEPS).optional().describe("\u6253\u5F00\u9875\u9762\u540E\u6267\u884C\u7684\u6B65\u9AA4\uFF08\u5199\u6CD5\u4E0E wxmp_run_steps \u76F8\u540C\uFF09\uFF0C\u53EF\u7701\u7565"),
+          restoreMocks: B.optional().describe("\u7ED3\u675F\u540E\u6062\u590D\u672C\u5DE5\u5177\u8BBE\u7F6E\u7684 mock\uFF0C\u9ED8\u8BA4 true"),
+          timeoutMs: z.number().int().min(1e3).max(18e5).optional().describe("\u603B\u8D85\u65F6\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4 300000"),
+          format: FORMAT
+        },
+        output: {
+          ...RunOut,
+          page: STR,
+          mocked: z.array(STR),
+          mockCalls: z.record(STR, N),
+          jsCoverage: z.unknown().nullable(),
+          coverageError: STR.optional(),
+          ...TAIL
+        },
+        handler: async (a, extra) => {
+          ensure();
+          const { page } = kit.pageUrl(a.page);
+          if (!S.pages.includes(page)) throw new Error(`\u9875\u9762 ${page} \u4E0D\u5728 app.json \u7684\u9875\u9762\u6E05\u5355\u91CC\u3002\u53EF\u7528\u9875\u9762\uFF1A${S.pages.join("\u3001")}`);
+          const mocks = a.mocks || [];
+          const pre = /* @__PURE__ */ new Set([...S.auto.mocks.keys()]);
+          const before = await S.auto.mockCalls().catch(() => []);
+          const steps = [...kit.mockSteps(mocks), navStep(page), ...a.steps || []];
+          if (S.jsCoverage) await S.jsCoverage.openWindow();
+          let r;
+          try {
+            r = await runCase({ title: `\u5355\u9875\u6D4B\u8BD5 ${page}`, steps, input: steps, stopOnFail: false, timeoutMs: a.timeoutMs ?? 3e5 }, extra);
+          } finally {
+            if (a.restoreMocks !== false) {
+              for (const m of new Set(mocks.map((m2) => m2.method || "request"))) if (!pre.has(m)) await S.auto.restore(m).catch(() => null);
+            }
+          }
+          let jsCoverage = null, coverageError;
+          if (S.jsCoverage) {
+            try {
+              jsCoverage = await pageJsCoverage(await S.jsCoverage.closeWindow(), page);
+            } catch (e) {
+              coverageError = e.message;
+            }
+          } else coverageError = "\u672A\u5F00\u542F JS \u7CBE\u786E\u8986\u76D6\u7387\uFF1Awxmp_attach_project \u4F20 coverage: true \u540E\u518D\u8C03\u7528\uFF08\u9700\u8981\u5F00\u53D1\u8005\u5DE5\u5177\u4EE5 --remote-debugging-port \u542F\u52A8\uFF09";
+          const after = await S.auto.mockCalls().catch(() => []);
+          const mockCalls = {};
+          for (const m of new Set(mocks.map((m2) => m2.method || "request"))) mockCalls[m] = after.filter((c) => c.method === m).length - before.filter((c) => c.method === m).length;
+          return { ...r, page, mocked: [...new Set(mocks.map((m) => m.method || "request"))], mockCalls, jsCoverage, coverageError };
+        },
+        markdown: (r) => {
+          const lines = [mdRun(r), "", `**\u9875\u9762 JS \u884C\u8986\u76D6\u7387\uFF08${r.page}\uFF0C\u53EA\u7B97\u6253\u5F00\u8BE5\u9875\u671F\u95F4\u65B0\u6267\u884C\u7684\u4EE3\u7801\uFF09**`];
+          const js = r.jsCoverage;
+          if (!js) lines.push(`- \u26A0 ${r.coverageError}`);
+          else if (!js.files.length) lines.push(`- \u6CA1\u6709\u627E\u5230\u9875\u9762\u76EE\u5F55\u5BF9\u5E94\u7684\u6E90\u6587\u4EF6\uFF08\u9875\u9762\u8DEF\u5F84 ${r.page}\uFF09`);
+          else {
+            lines.push(`- \u884C ${js.totals.lines.covered}/${js.totals.lines.total}\uFF08${js.totals.lines.pct}%\uFF09 \xB7 \u5206\u652F ${js.totals.branches.covered}/${js.totals.branches.total}\uFF08${js.totals.branches.pct}%\uFF09 \xB7 \u51FD\u6570 ${js.totals.functions.covered}/${js.totals.functions.total}\uFF08${js.totals.functions.pct}%\uFF09`, "", "| \u6587\u4EF6 | \u884C | \u5206\u652F | \u51FD\u6570 | \u672A\u8986\u76D6\u884C |", "|---|---|---|---|---|");
+            for (const f of js.files.slice(0, 20)) lines.push(`| ${f.file} | ${f.lines.covered}/${f.lines.total}\uFF08${f.lines.pct}%\uFF09 | ${f.branches.covered}/${f.branches.total}\uFF08${f.branches.pct}%\uFF09 | ${f.functions.covered}/${f.functions.total}\uFF08${f.functions.pct}%\uFF09 | ${f.uncoveredLines || "-"} |`);
+            lines.push("", `- \u540C\u671F\u6267\u884C\u7684\u5171\u4EAB\u4EE3\u7801\uFF1A${js.shared.files} \u4E2A\u6587\u4EF6\uFF0C\u8986\u76D6 ${js.shared.linesCovered} \u884C\uFF08\u4E0D\u5F52\u5230\u672C\u9875\u9762\uFF09`);
+          }
+          if (r.mocked.length) lines.push("", `mock \u8C03\u7528\u6B21\u6570\uFF1A${r.mocked.map((m) => `${m} ${r.mockCalls[m] || 0}`).join("\u3001")}`);
+          return lines.join("\n");
+        },
+        shrink: (r) => ({ ...shrinkRun(r), jsCoverage: r.jsCoverage ? { ...r.jsCoverage, files: r.jsCoverage.files.slice(0, 10).map((f) => ({ file: f.file, lines: f.lines.pct + "%", uncoveredLines: f.uncoveredLines })) } : null })
+      },
+      {
+        name: "wxmp_check_perf",
+        title: "\u6027\u80FD\u68C0\u67E5\uFF08\u4E0E\u57FA\u7EBF\u6BD4\u8F83\uFF09",
+        description: "\u6253\u5F00\u540C\u4E00\u4E2A\u9875\u9762\u82E5\u5E72\u6B21\uFF0C\u7EDF\u8BA1 setData \u8C03\u7528\u6B21\u6570\u3001\u6570\u636E\u91CF\u3001\u5355\u6B21\u6700\u5927\u6570\u636E\u91CF\uFF0C\u4EE5\u53CA\u9875\u9762\u8DEF\u7531\u8017\u65F6\u3001\u9996\u6B21\u6E32\u67D3\u8017\u65F6\u3001\u9996\u5C4F\u65F6\u95F4\uFF08\u6765\u81EA wx.getPerformance\uFF09\uFF0C\u53D6\u4E2D\u4F4D\u6570\u4E0E\u57FA\u7EBF\u6BD4\u8F83\uFF1B\u8D85\u8FC7\u9608\u503C\u65F6 ok \u4E3A false \u5E76\u5217\u51FA\u8D85\u6807\u6307\u6807\u3002\u9608\u503C\u4F18\u5148\u53D6 thresholds \u91CC\u7684\u7EDD\u5BF9\u503C\uFF0C\u5426\u5219\u4E3A\u57FA\u7EBF\u4E0A\u6D6E tolerance%\u3002\u9996\u6B21\u4F7F\u7528\u4F20 updateBaseline: true \u751F\u6210\u57FA\u7EBF\u3002\u6570\u503C\u6765\u81EA\u5F00\u53D1\u8005\u5DE5\u5177\u6A21\u62DF\u5668\uFF08\u684C\u9762\u73AF\u5883\uFF09\uFF0C\u4E0D\u80FD\u4EE3\u8868\u771F\u673A\uFF1B\u542F\u52A8\u8017\u65F6\u5728\u6A21\u62DF\u5668\u91CC\u53D6\u4E0D\u5230\uFF0C\u4E0D\u5728\u7EDF\u8BA1\u8303\u56F4\u5185\u3002",
+        annotations: RW(),
+        input: {
+          page: STR.optional().describe("\u9875\u9762\u8DEF\u5F84\uFF0C\u53EF\u5E26 query\uFF1B\u9ED8\u8BA4\u5165\u53E3\u9875"),
+          repeats: z.number().int().min(1).max(10).optional().describe("\u91CD\u590D\u6253\u5F00\u6B21\u6570\uFF0C\u53D6\u4E2D\u4F4D\u6570\uFF0C\u9ED8\u8BA4 3"),
+          baseline: STR.optional().describe("\u57FA\u7EBF\u6587\u4EF6\u8DEF\u5F84\uFF08JSON\uFF09\uFF0C\u9ED8\u8BA4 <\u4EA7\u7269\u76EE\u5F55>/perf-baseline.json"),
+          updateBaseline: B.optional().describe("\u7528\u672C\u6B21\u7ED3\u679C\u66F4\u65B0\u57FA\u7EBF\uFF08\u8BE5\u9875\u9762\u5728\u57FA\u7EBF\u6587\u4EF6\u91CC\u7684\u8BB0\u5F55\u88AB\u66FF\u6362\uFF09\uFF0C\u9ED8\u8BA4 false"),
+          tolerance: N.optional().describe("\u5141\u8BB8\u6BD4\u57FA\u7EBF\u9AD8\u51FA\u767E\u5206\u6BD4\uFF0C\u9ED8\u8BA4 20"),
+          thresholds: z.object({
+            setDataCalls: N.optional(),
+            setDataBytes: N.optional(),
+            setDataMaxBytes: N.optional(),
+            routeMs: N.optional(),
+            firstRenderMs: N.optional(),
+            firstScreenMs: N.optional()
+          }).optional().describe("\u7EDD\u5BF9\u9608\u503C\uFF08\u4E0A\u9650\uFF09\uFF1AsetDataCalls \u6B21\u3001setDataBytes / setDataMaxBytes \u5B57\u8282\u3001routeMs / firstRenderMs / firstScreenMs \u6BEB\u79D2\uFF1B\u4F18\u5148\u4E8E\u57FA\u7EBF"),
+          format: FORMAT
+        },
+        output: {
+          ok: B,
+          page: STR,
+          repeats: N,
+          metrics: z.array(z.object({ key: STR, name: STR, unit: STR, values: z.array(N.nullable()), median: N.nullable(), baseline: N.nullable(), limit: N.nullable(), status: z.enum(["PASS", "FAIL", "no-baseline", "n/a"]) })),
+          failed: z.array(STR),
+          baselineFile: STR,
+          baselineUpdated: B,
+          pageError: STR.optional(),
+          note: STR,
+          ...TAIL
+        },
+        handler: async (a, extra) => {
+          ensure();
+          const { page } = kit.pageUrl(a.page || S.entry);
+          if (!S.pages.includes(page)) throw new Error(`\u9875\u9762 ${page} \u4E0D\u5728 app.json \u7684\u9875\u9762\u6E05\u5355\u91CC\u3002\u53EF\u7528\u9875\u9762\uFF1A${S.pages.join("\u3001")}`);
+          const runs = [];
+          let pageError;
+          for (let n = 0; n < (a.repeats ?? 3); n++) {
+            const stat = {};
+            const list = await runSteps(S.auto, ctxOf(), [navStep(page)], { stat });
+            if (list[0].status !== "PASS") {
+              pageError = `\u9875\u9762 ${page} \u6253\u5F00\u5931\u8D25\uFF1A${list[0].message}`;
+              break;
+            }
+            runs.push({ setData: stat.setData, perf: await S.auto.callFunction(kit.PERF_FN, [page]).catch(() => null) });
+          }
+          if (!runs.length) throw new Error(pageError);
+          const baselineFile = a.baseline ? path.resolve(a.baseline) : path.join(ARTIFACTS_DIR, "perf-baseline.json");
+          const base = kit.readBaseline(baselineFile);
+          const prev = base && base.pages && base.pages[page];
+          const metrics = kit.judge(runs, prev || null, a.thresholds, a.tolerance ?? 20);
+          const failed = metrics.filter((m) => m.status === "FAIL").map((m) => m.name);
+          let baselineUpdated = false;
+          if (a.updateBaseline) {
+            const values = Object.fromEntries(metrics.filter((m) => m.median !== null).map((m) => [m.key, m.median]));
+            kit.writeBaseline(baselineFile, page, values);
+            baselineUpdated = true;
+            for (const m of metrics) {
+              m.baseline = values[m.key] ?? null;
+              if (m.status === "no-baseline") m.status = "PASS";
+            }
+          }
+          const note = [
+            pageError,
+            !prev && !baselineUpdated && metrics.some((m) => m.status === "no-baseline") ? `\u6CA1\u6709\u627E\u5230\u9875\u9762 ${page} \u7684\u57FA\u7EBF\uFF1A\u9700\u8981\u6BD4\u8F83\u65F6\u5148\u4F20 updateBaseline: true \u751F\u6210\u57FA\u7EBF` : "",
+            metrics.some((m) => m.status === "n/a") ? "n/a \u8868\u793A\u6A21\u62DF\u5668\u91CC\u6CA1\u6709\u53D6\u5230\u8FD9\u9879\u6570\u503C\uFF08\u57FA\u7840\u5E93\u4E0D\u652F\u6301 wx.getPerformance \u6216\u9875\u9762\u6CA1\u6709\u5BF9\u5E94\u6761\u76EE\uFF09" : ""
+          ].filter(Boolean).join("\uFF1B");
+          return { ok: !failed.length, page, repeats: runs.length, metrics, failed, baselineFile, baselineUpdated, pageError, note };
+        },
+        markdown: (r) => {
+          const fmt = (m, v) => v === null ? "-" : m.unit === "bytes" ? fmtBytes(v) : v + m.unit;
+          const lines = [`**\u6027\u80FD\u68C0\u67E5 ${r.page}** \u2014 \u91CD\u590D ${r.repeats} \u6B21\uFF0C\u53D6\u4E2D\u4F4D\u6570 \u2014 ${r.ok ? "\u901A\u8FC7" : "\u8D85\u6807\uFF1A" + r.failed.join("\u3001")}`, "", "| \u6307\u6807 | \u5404\u6B21 | \u4E2D\u4F4D\u6570 | \u57FA\u7EBF | \u9608\u503C | \u7ED3\u679C |", "|---|---|---|---|---|---|"];
+          for (const m of r.metrics) lines.push(`| ${m.name} | ${m.values.map((v) => fmt(m, v)).join(" / ")} | ${fmt(m, m.median)} | ${fmt(m, m.baseline)} | ${fmt(m, m.limit)} | ${m.status === "PASS" ? "\u901A\u8FC7" : m.status === "FAIL" ? "\u8D85\u6807" : m.status} |`);
+          lines.push("", `- \u57FA\u7EBF\u6587\u4EF6\uFF1A${r.baselineFile}${r.baselineUpdated ? "\uFF08\u5DF2\u66F4\u65B0\uFF09" : ""}`);
+          if (r.note) lines.push("", `> ${r.note}`);
+          return lines.join("\n");
+        }
+      },
+      {
+        name: "wxmp_explore_pages",
+        title: "\u904D\u5386\u9875\u9762\u751F\u6210\u573A\u666F",
+        description: "\u81EA\u52A8\u70B9\u904D\u9875\u9762\u4E0A\u7684\u53EF\u70B9\u51FB\u5143\u7D20\uFF1A\u4ECE\u6307\u5B9A\u9875\u9762\u51FA\u53D1\uFF0C\u9010\u4E2A\u70B9\u51FB\u5143\u7D20\uFF0C\u70B9\u51FB\u540E\u53D1\u751F\u8DF3\u8F6C\u7684\u518D\u7EE7\u7EED\u70B9\u4E0B\u4E00\u5C42\uFF08\u6700\u591A maxDepth \u5C42\uFF09\u3002\u6BCF\u6761\u8DEF\u5F84\u90FD\u4ECE\u91CD\u65B0\u6253\u5F00\u9875\u9762\u5F00\u59CB\u6267\u884C\uFF0C\u628A\u6CA1\u6709\u62A5\u9519\u7684\u8DEF\u5F84\u5199\u6210\u573A\u666F\u6587\u4EF6\uFF08\u7ED9 wxmp_run_scenario \u6267\u884C\uFF0C\u65AD\u8A00\u4E3A\u505C\u7559\u5728\u76EE\u6807\u9875\u9762\uFF09\uFF1B\u62A5\u9519\u7684\u8DEF\u5F84\u5355\u72EC\u5217\u51FA\u3002\u6709\u5916\u90E8\u526F\u4F5C\u7528\u7684\u64CD\u4F5C\uFF08\u652F\u4ED8\u3001\u5220\u9664\u3001\u9000\u51FA\u767B\u5F55\u7B49\uFF09\u9ED8\u8BA4\u8DF3\u8FC7\u3002\u904D\u5386\u4F1A\u771F\u5B9E\u70B9\u51FB\u9875\u9762\u5143\u7D20\u5E76\u53EF\u80FD\u6539\u52A8\u672C\u5730\u7F13\u5B58\uFF1B\u4F9D\u8D56\u63A5\u53E3\u7684\u9875\u9762\u8BF7\u5148 mock\uFF0C\u5426\u5219\u4F1A\u56E0 request:fail \u88AB\u8BB0\u4E3A\u62A5\u9519\u3002",
+        annotations: RW(),
+        input: {
+          pages: z.array(STR).optional().describe("\u51FA\u53D1\u9875\u9762\uFF08\u9ED8\u8BA4 app.json \u91CC\u7684\u5168\u90E8\u9875\u9762\uFF09"),
+          maxDepth: z.number().int().min(1).max(5).optional().describe("\u6700\u591A\u70B9\u51E0\u5C42\uFF0C\u9ED8\u8BA4 2"),
+          maxPaths: z.number().int().min(1).max(500).optional().describe("\u6700\u591A\u6267\u884C\u591A\u5C11\u6761\u8DEF\u5F84\uFF0C\u9ED8\u8BA4 80\uFF1B\u8D85\u51FA\u90E8\u5206\u4E0D\u518D\u904D\u5386\uFF08\u7ED3\u679C\u91CC truncated \u4E3A true\uFF09"),
+          tags: z.array(STR).optional().describe("\u8981\u70B9\u51FB\u7684\u6807\u7B7E\uFF0C\u9ED8\u8BA4 button / navigator / image / switch / picker"),
+          skip: STR.optional().describe("\u6B63\u5219\uFF1A\u9009\u62E9\u5668\u6216\u6587\u672C\u547D\u4E2D\u7684\u5143\u7D20\u4E0D\u70B9\uFF0C\u66FF\u6362\u9ED8\u8BA4\u89C4\u5219"),
+          file: STR.optional().describe("\u573A\u666F\u6587\u4EF6\u8F93\u51FA\u8DEF\u5F84\uFF08JSON\uFF09\uFF0C\u9ED8\u8BA4 <\u4EA7\u7269\u76EE\u5F55>/scenarios/explore-<\u65F6\u95F4\u6233>.json"),
+          timeoutMs: z.number().int().min(1e3).max(36e5).optional().describe("\u904D\u5386\u7684\u603B\u65F6\u9650\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4 900000"),
+          format: FORMAT
+        },
+        output: {
+          ok: B,
+          file: STR,
+          pages: z.array(STR),
+          settings: z.unknown(),
+          summary: z.object({ paths: N, cases: N, failed: N, pageErrors: N, skipped: N }),
+          cases: z.array(z.object({ title: STR, page: STR })),
+          failures: z.array(z.object({ path: STR, reason: STR, file: STR.optional(), line: N.optional() })),
+          pageErrors: z.array(z.object({ page: STR, reason: STR })),
+          skipped: z.array(STR),
+          ...TAIL
+        },
+        handler: async (a, extra) => {
+          ensure();
+          const pages = a.pages ? S.pages.filter((p) => a.pages.includes(p)) : S.pages;
+          if (!pages.length) throw new Error("pages \u6CA1\u6709\u5339\u914D\u5230\u9875\u9762\u3002\u53EF\u7528\u9875\u9762\u89C1 wxmp_attach_project \u8FD4\u56DE\u7684 pages");
+          const maxDepth = a.maxDepth ?? 2, maxPaths = a.maxPaths ?? 80;
+          const skip = new RegExp(a.skip || kit.DEFAULT_SKIP);
+          const tags = a.tags || kit.DEFAULT_TAGS;
+          const deadline = Date.now() + (a.timeoutMs ?? 9e5);
+          const file = a.file ? path.resolve(a.file) : path.join(ARTIFACTS_DIR, "scenarios", "explore-" + stamp() + ".json");
+          const cases = [], failures = [], pageErrors = [], skipped = [];
+          const queue = pages.map((p) => ({ page: p, taps: [], depth: 0 }));
+          let ran = 0, truncated = false;
+          while (queue.length) {
+            if (ran >= maxPaths || Date.now() > deadline || extra && extra.signal && extra.signal.aborted) {
+              truncated = true;
+              break;
+            }
+            const node = queue.shift();
+            const steps = [navStep(node.page), ...node.taps];
+            const list = await runSteps(S.auto, ctxOf(), steps, {});
+            ran++;
+            const bad = list.find((s) => s.status !== "PASS");
+            const last = list[list.length - 1];
+            const label = node.page + (node.taps.length ? " \u203A " + node.taps.map(kit.stepLabel).join(" \u203A ") : "");
+            const exc = bad && (bad.exceptions || []).find((e) => !e.expected);
+            const src = (e) => e && e.source ? { file: e.source.file, line: e.source.line } : void 0;
+            if (node.taps.length) {
+              if (bad) failures.push({ path: label, reason: bad.message, ...src(exc) || {} });
+              else cases.push({ title: `\u3010\u904D\u5386\u3011${label}`, page: kit.detailOf(last).page || node.page, when: steps, then: [{ action: "assertPage", path: kit.detailOf(last).page || node.page }] });
+            } else if (bad) pageErrors.push({ page: node.page, reason: bad.message });
+            if (bad || node.depth >= maxDepth || !(node.depth === 0 || kit.detailOf(last).navigated)) continue;
+            const info = await S.auto.inspect();
+            const els = info.elements.filter((e) => tags.includes(e.tag) && e.selector);
+            const seen = /* @__PURE__ */ new Set();
+            for (const el of els) {
+              const t = kit.locateStep("tap", els, el);
+              const k = JSON.stringify(t);
+              if (seen.has(k)) continue;
+              seen.add(k);
+              if (skip.test(el.selector + " " + (el.text || ""))) {
+                skipped.push(node.page + " " + kit.stepLabel(t) + (el.text ? `(${el.text})` : ""));
+                continue;
+              }
+              queue.push({ page: node.page, taps: [...node.taps, t], depth: node.depth + 1 });
+            }
+          }
+          if (extra && extra.signal && extra.signal.aborted) truncated = true;
+          await absorbLogs().catch(() => null);
+          const scenario = { name: "\u81EA\u52A8\u904D\u5386", given: [], cases: cases.map(({ title, when, then }) => ({ title, when, then })) };
+          if (cases.length) {
+            const c = compile(scenario);
+            if (c.errors) throw new Error("\u751F\u6210\u7684\u573A\u666F\u6587\u4EF6\u6CA1\u6709\u901A\u8FC7\u6821\u9A8C\uFF08\u5DE5\u5177\u5185\u90E8\u95EE\u9898\uFF0C\u8BF7\u53CD\u9988\u7ED9\u7EF4\u62A4\u8005\uFF09\uFF1A\n" + c.errors.join("\n"));
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, JSON.stringify(scenario, null, 2));
+          }
+          const summary = { paths: ran, cases: cases.length, failed: failures.length, pageErrors: pageErrors.length, skipped: skipped.length };
+          return {
+            ok: !failures.length && !pageErrors.length,
+            file,
+            pages,
+            settings: { maxDepth, maxPaths, tags, skip: skip.source },
+            summary,
+            cases: [...cases],
+            failures,
+            pageErrors,
+            skipped,
+            truncated,
+            coverage: coverage(ctxOf()),
+            note: [cases.length ? "\u573A\u666F\u6587\u4EF6\u5DF2\u751F\u6210\uFF1A\u53EF\u7528 wxmp_run_scenario {file} \u6267\u884C\uFF0C\u7528\u4F8B\u53EA\u6709\u64CD\u4F5C\u4E0E\u300C\u505C\u7559\u5728\u76EE\u6807\u9875\u9762\u300D\u7684\u65AD\u8A00\uFF0C\u4E1A\u52A1\u65AD\u8A00\u9700\u8981\u624B\u5DE5\u8865\u5145\u3002" : "\u6CA1\u6709\u751F\u6210\u573A\u666F\u6587\u4EF6\uFF1A\u6240\u6709\u8DEF\u5F84\u90FD\u62A5\u9519\u6216\u88AB\u8DF3\u8FC7\u3002", truncated ? "\u8FBE\u5230 maxPaths \u6216\u65F6\u9650\uFF0C\u904D\u5386\u63D0\u524D\u7ED3\u675F\uFF0C\u8FD8\u6709\u5143\u7D20\u6CA1\u6709\u70B9\u5230\u3002" : "", "\u904D\u5386\u540E\u5C0F\u7A0B\u5E8F\u505C\u5728\u6700\u540E\u4E00\u6761\u8DEF\u5F84\u7684\u9875\u9762\u4E0A\uFF1B\u9700\u8981\u5E72\u51C0\u72B6\u6001\u7528 wxmp_reset_session\u3002"].filter(Boolean).join(" ")
+          };
+        },
+        markdown: (r) => {
+          const s = r.summary;
+          const lines = [`**\u9875\u9762\u904D\u5386** ${r.pages.join("\u3001")} \u2014 \u6267\u884C ${s.paths} \u6761\u8DEF\u5F84 \xB7 \u53EF\u7528 ${s.cases} \u6761 \xB7 \u62A5\u9519 ${s.failed} \u6761 \xB7 \u9875\u9762\u6253\u4E0D\u5F00 ${s.pageErrors} \u4E2A \xB7 \u8DF3\u8FC7 ${s.skipped} \u4E2A\u5143\u7D20${r.truncated ? " \xB7 \u63D0\u524D\u7ED3\u675F" : ""}`, "", `- \u573A\u666F\u6587\u4EF6\uFF1A${r.file}`];
+          if (r.pageErrors.length) {
+            lines.push("", "**\u6253\u5F00\u5C31\u62A5\u9519\u7684\u9875\u9762\uFF08\u6CA1\u6709\u904D\u5386\uFF09**");
+            for (const p of r.pageErrors) lines.push(`- ${p.page}\uFF1A${cell(p.reason, 160)}`);
+          }
+          if (r.failures.length) {
+            lines.push("", "**\u62A5\u9519\u7684\u8DEF\u5F84\uFF08\u6CA1\u6709\u5199\u5165\u573A\u666F\uFF09**");
+            for (const f of r.failures.slice(0, 30)) lines.push(`- ${f.path}\uFF1A${cell(f.reason, 140)}${f.file ? ` @ ${f.file}:${f.line}` : ""}`);
+          }
+          if (r.cases.length) {
+            lines.push("", "**\u5199\u5165\u573A\u666F\u7684\u8DEF\u5F84**");
+            for (const c of r.cases.slice(0, 40)) lines.push(`- ${c.title.replace(/^【遍历】/, "")} \u2192 ${c.page}`);
+          }
+          if (r.skipped.length) lines.push("", `\u8DF3\u8FC7\u7684\u5143\u7D20\uFF1A${r.skipped.slice(0, 20).join("\u3001")}${r.skipped.length > 20 ? ` \u7B49 ${r.skipped.length} \u4E2A` : ""}`);
+          lines.push("", `> ${r.note}`);
+          return lines.join("\n");
+        },
+        shrink: (r) => ({ ...r, cases: r.cases.slice(0, 30), failures: r.failures.slice(0, 20), pageErrors: r.pageErrors.slice(0, 10), skipped: r.skipped.slice(0, 10) })
+      },
+      {
+        name: "wxmp_fuzz_form",
+        title: "\u8868\u5355\u8F93\u5165 fuzz",
+        description: "\u8868\u5355\u5065\u58EE\u6027\u6D4B\u8BD5\uFF1A\u5728\u8868\u5355\u9875\u7684\u6BCF\u4E2A\u8F93\u5165\u6846\u91CC\u4F9D\u6B21\u8F93\u5165\u8FB9\u754C\u4E0E\u5F02\u5E38\u503C\uFF08\u8D85\u957F\u6587\u672C\u3001\u7279\u6B8A\u5B57\u7B26\u3001\u7A7A\u503C\u3001\u7EAF\u7A7A\u767D\u3001\u6570\u503C\u4E0E\u65E5\u671F\u8FB9\u754C\u3001SQL \u4E0E\u8DEF\u5F84\u3001\u4E0D\u53EF\u89C1\u5B57\u7B26\u3001emoji\uFF09\uFF0C\u6BCF\u6B21\u8F93\u5165\u540E\u53EF\u70B9\u51FB\u63D0\u4EA4\u6309\u94AE\uFF0C\u68C0\u67E5\u9875\u9762\u662F\u5426\u629B\u5F02\u5E38\u3002\u6BCF\u79CD\u8F93\u5165\u6267\u884C\u4E00\u904D\uFF0C\u7ED3\u679C\u6309\u300C\u8F93\u5165\u6846 \xD7 \u8F93\u5165\u503C\u300D\u7ED9\u51FA PASS/FAIL \u4E0E\u5F02\u5E38\u4F4D\u7F6E\u3002\u53EA\u8986\u76D6 input / textarea\uFF1B\u9009\u62E9\u5668\u3001\u5F00\u5173\u7B49\u53EA\u80FD\u7ED9\u5B9A\u56FA\u5B9A\u503C\u3002\u901A\u8FC7\u53EA\u8BF4\u660E\u6CA1\u6709\u62A5\u5F02\u5E38\uFF0C\u8F93\u5165\u662F\u5426\u88AB\u6B63\u786E\u5904\u7406\u4ECD\u9700\u65AD\u8A00\u3002",
+        annotations: RW(),
+        input: {
+          page: z.string().min(1).describe("\u8868\u5355\u9875\u8DEF\u5F84\uFF0C\u53EF\u5E26 query"),
+          fields: z.array(STR).optional().describe("\u8F93\u5165\u6846\u9009\u62E9\u5668\uFF1B\u9ED8\u8BA4\u81EA\u52A8\u627E\u51FA\u9875\u9762\u4E0A\u7684 input / textarea"),
+          submit: z.union([STR, z.literal(false)]).optional().describe("\u63D0\u4EA4\u6309\u94AE\u9009\u62E9\u5668\uFF1B\u9ED8\u8BA4\u81EA\u52A8\u627E\u6587\u672C\u4E3A\u300C\u63D0\u4EA4 / \u4FDD\u5B58\u300D\u7684\u6309\u94AE\uFF0C\u4F20 false \u4E0D\u70B9\u63D0\u4EA4"),
+          payloads: z.array(STR).max(30).optional().describe("\u81EA\u5B9A\u4E49\u8F93\u5165\u503C\u5217\u8868\uFF0C\u66FF\u6362\u9ED8\u8BA4\u7684 10 \u79CD"),
+          timeoutMs: z.number().int().min(1e3).max(18e5).optional().describe("\u6BCF\u79CD\u8F93\u5165\u7684\u603B\u8D85\u65F6\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4 300000"),
+          format: FORMAT
+        },
+        output: {
+          ok: B,
+          page: STR,
+          fields: z.array(STR),
+          submit: STR.nullable(),
+          summary: z.object({ payloads: N, cases: N, passed: N, failed: N }),
+          results: z.array(z.object({ payload: STR, field: STR, status: z.enum(["PASS", "FAIL", "ERROR"]), message: STR.optional(), file: STR.optional(), line: N.optional() })),
+          note: STR,
+          ...TAIL
+        },
+        handler: async (a, extra) => {
+          ensure();
+          const { page } = kit.pageUrl(a.page);
+          if (!S.pages.includes(page)) throw new Error(`\u9875\u9762 ${page} \u4E0D\u5728 app.json \u7684\u9875\u9762\u6E05\u5355\u91CC\u3002\u53EF\u7528\u9875\u9762\uFF1A${S.pages.join("\u3001")}`);
+          await runSteps(S.auto, ctxOf(), [navStep(page)], {});
+          const info = await S.auto.inspect();
+          const els = info.elements;
+          const inputs = a.fields ? a.fields.map((s) => ({ selector: s, text: "", tag: "input" })) : els.filter((e) => /^(input|textarea)$/.test(e.tag) && e.selector);
+          if (!inputs.length) throw new Error(`\u9875\u9762 ${page} \u4E0A\u6CA1\u6709\u627E\u5230\u8F93\u5165\u6846\uFF08input / textarea\uFF09\u3002\u53EF\u7528 wxmp_inspect_page \u67E5\u770B\u5143\u7D20\u540E\u7528 fields \u6307\u5B9A`);
+          const inputsAll = els.filter((e) => /^(input|textarea)$/.test(e.tag) && e.selector);
+          const fieldSteps = inputs.map((f) => kit.locateStep("input", a.fields ? inputs : inputsAll, f));
+          const submit = a.submit === false ? null : a.submit ? { action: "tap", selector: a.submit } : kit.pickSubmit(els);
+          const payloads = a.payloads ? a.payloads.map((v, i) => ({ name: `\u81EA\u5B9A\u4E49\u8F93\u5165 ${i + 1}`, value: v })) : kit.DEFAULT_PAYLOADS;
+          const results = [];
+          for (const p of payloads) {
+            const steps = [navStep(page), ...fieldSteps.map((f) => ({ ...f, value: p.value })), ...submit ? [submit] : []];
+            const r = await runCase({ title: `\u3010fuzz\u3011${p.name}`, steps, input: steps, stopOnFail: false, timeoutMs: a.timeoutMs ?? 3e5 }, extra);
+            const rows = [[{ field: "(\u6253\u5F00\u9875\u9762)" }, r.steps[0]], ...fieldSteps.map((f, i) => [{ field: kit.stepLabel(f) }, r.steps[1 + i]])];
+            if (submit) rows.push([{ field: "(\u70B9\u51FB\u63D0\u4EA4)" }, r.steps[r.steps.length - 1]]);
+            for (const [{ field }, s] of rows) {
+              const exc = (s.exceptions || []).find((e) => !e.expected);
+              results.push({ payload: p.name, field, status: s.status, message: s.message || void 0, ...exc && exc.source ? { file: exc.source.file, line: exc.source.line } : {} });
+            }
+          }
+          const bad = results.filter((x) => x.status !== "PASS");
+          return {
+            ok: !bad.length,
+            page,
+            fields: fieldSteps.map(kit.stepLabel),
+            submit: submit ? kit.stepLabel(submit) : null,
+            summary: { payloads: payloads.length, cases: payloads.length, passed: payloads.length - new Set(bad.map((b) => b.payload)).size, failed: new Set(bad.map((b) => b.payload)).size },
+            results,
+            note: ["\u53EA\u68C0\u67E5\u662F\u5426\u629B\u5F02\u5E38\u4E0E\u6B65\u9AA4\u80FD\u5426\u6267\u884C\uFF1B\u8F93\u5165\u662F\u5426\u88AB\u6B63\u786E\u5904\u7406\uFF08\u6821\u9A8C\u63D0\u793A\u3001\u4FDD\u5B58\u7ED3\u679C\uFF09\u9700\u8981\u53E6\u5916\u5199\u65AD\u8A00\u3002", "\u7A7A\u503C\u7528\u4F8B\u4F9D\u8D56 input \u6B65\u9AA4\u7684 value \u4E3A\u7A7A\u5B57\u7B26\u4E32\u3002"].join(" ")
+          };
+        },
+        markdown: (r) => {
+          const badRows = r.results.filter((x) => x.status !== "PASS");
+          const verdict = r.ok ? "\u5168\u90E8\u901A\u8FC7\uFF0C\u6CA1\u6709\u629B\u5F02\u5E38" : "\u53D1\u73B0 " + badRows.length + " \u9879\u5F02\u5E38";
+          const submitNote = r.submit || "\u672A\u70B9\u51FB\uFF08\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u63D0\u4EA4\u6309\u94AE\uFF0C\u6216 submit: false\uFF09";
+          const lines = [
+            "**\u8868\u5355 fuzz " + r.page + "** \u2014 \u8F93\u5165\u6846 " + r.fields.length + " \u4E2A \xD7 \u8F93\u5165\u503C " + r.summary.payloads + " \u79CD \u2014 " + verdict,
+            "",
+            "- \u8F93\u5165\u6846\uFF1A" + r.fields.join("\u3001"),
+            "- \u63D0\u4EA4\u6309\u94AE\uFF1A" + submitNote,
+            "",
+            "| \u8F93\u5165\u503C | \u4F4D\u7F6E | \u7ED3\u679C | \u8BF4\u660E |",
+            "|---|---|---|---|"
+          ];
+          for (const x of badRows.slice(0, 40)) lines.push(`| ${x.payload} | ${x.field} | ${x.status} | ${cell([x.message, x.file ? `@ ${x.file}:${x.line}` : ""].filter(Boolean).join(" "), 200)} |`);
+          if (badRows.length > 40) lines.push(`| \u2026\u53E6\u6709 ${badRows.length - 40} \u9879 | | | |`);
+          lines.push("", `> ${r.note}`);
+          return lines.join("\n");
+        },
+        shrink: (r) => ({ ...r, results: r.results.filter((x) => x.status !== "PASS").slice(0, 30) })
       },
       {
         name: "wxmp_close_project",

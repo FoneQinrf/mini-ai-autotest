@@ -65,6 +65,10 @@ wxmp_close_project                                       # 结束
 - 怀疑用例不稳定时给 `wxmp_run_steps` 传 `rerun:3`，看返回的 `passRate` 和 `failedRuns`。
 - 多条相关用例写成场景文件，用 `wxmp_run_scenario {file}` 一次执行，格式见 [reference/tools.md](reference/tools.md)。
 - 行为测试：`wxmp_plan_behavior` 扫描工程里的单元测试并生成实施方案 → 把用例清单和待补充项给用户审核 → 用户确认后 `wxmp_run_behavior {file, approved:true}` 执行。没有 `approved:true` 不会执行。
+- 只测一个页面并要看它的 JS 行覆盖率：`wxmp_test_page {page, mocks?, steps?}`（mock 随调用生效并恢复）。整次会话的覆盖率仍看 `wxmp_generate_report`。
+- 性能检查：`wxmp_check_perf {page}`，与基线比较；第一次用 `updateBaseline: true` 录入基线，也可用 `thresholds` 指定上限。
+- 页面多、手写用例工作量大时：`wxmp_explore_pages {pages:[...]}` 自动点一遍并把不报错的路径生成场景文件，再用 `wxmp_run_scenario {file}` 执行。生成的用例没有业务断言。
+- 表单页稳定性：`wxmp_fuzz_form {page}`，用超长文本、特殊字符、空值等输入并提交，检查是否抛异常。
 - 设计图还原度：用户给了设计稿来源（`.pen` / PNG / 图片地址）后，让小程序停在对应页面，调用 `wxmp_compare_design {design}`。没有设计稿时先向用户要，不要自行猜测。
 
 完整参数见 [reference/tools.md](reference/tools.md)。
@@ -137,6 +141,9 @@ wxmp_close_project                                       # 结束
 - 手势步骤派发的是合成的 touch 事件，不经过系统手势识别。
 - `callVm` 只在 uni-app 下可用，Taro 取不到组件实例。
 - scroll-view 内部滚动与 `network` 步骤依赖开发者工具以 `--remote-debugging-port` 启动，其它步骤不依赖。
-- `setData` 统计从页面挂载后开始，首页初次渲染的调用统计不到（报告标 `partial:true`）。
+- `setData` 统计从页面挂载后开始，首页初次渲染的调用统计不到（报告标 `partial:true`）；某类页面第一次打开时的调用也不计入，`wxmp_check_perf` 已用预热打开规避。
+- `wxmp_check_perf` 不统计启动耗时；耗时受模拟器和机器负载影响，只适合与基线比较。
+- `wxmp_explore_pages` 依赖接口的页面需要先 mock，否则会被记为报错路径。
+- `wxmp_fuzz_form` 只检查是否抛异常，不校验输入处理是否正确。
 - 登录态预置、故障注入、视觉对比暂未提供。
 - 客户端取消请求后，按 MCP 协议服务不回包。

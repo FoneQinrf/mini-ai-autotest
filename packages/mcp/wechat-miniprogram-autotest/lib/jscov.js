@@ -492,7 +492,9 @@ class JsCoverage {
 
   _on(d) {
     let m
-    try { m = JSON.parse(d) } catch (e) { return }
+    // Cdp 回调给的是已解析的事件对象（method / params / sessionId），不是原始报文
+    if (typeof d !== 'string') m = d
+    else try { m = JSON.parse(d) } catch (e) { return }
     if (m.id && this.pending.has(m.id)) {
       const p = this.pending.get(m.id)
       this.pending.delete(m.id)
@@ -631,6 +633,8 @@ class JsCoverage {
     const { result } = await this.send('Profiler.takePreciseCoverage', {}, sid)
     const scripts = this.scripts.get(sid)
     for (const r of result) {
+      // 单页统计窗口开着：这次的增量（V8 取数后清零）同时记一份
+      if (this.win) this.win.set(sid + '|' + r.scriptId, this.win.has(sid + '|' + r.scriptId) ? mergeFns(this.win.get(sid + '|' + r.scriptId), r.functions) : r.functions)
       const prev = this.raw.find((x) => x.sessionId === sid && x.scriptId === r.scriptId)
       if (prev) { prev.functions = mergeFns(prev.functions, r.functions); continue }
       const meta = scripts && scripts.get(r.scriptId)
@@ -645,6 +649,28 @@ class JsCoverage {
       if (source != null) this.raw.push({ scriptId: id, url: meta.url, sessionId: sid, sourceMapURL: meta.sourceMapURL, source, functions: [] })
     }
     return true
+  }
+
+  // 单页统计窗口：openWindow 到 closeWindow 之间新执行的代码。先把窗口开始前攒下的计数取走，
+  // 之后每次取数的增量都记到窗口里；结束时带上「一次都没执行过」的脚本（整段 0 次），页面没打开过才是 0
+  async openWindow() {
+    await this.snapshot().catch(() => null)
+    // 已被 V8 优化的函数再次执行时不会累加调用次数（重开同一页面会得到 0）：停掉再开精确覆盖率会全量去优化
+    if (this.logic) {
+      await this.send('Profiler.stopPreciseCoverage', {}, this.logic).catch(() => null)
+      await this.send('Profiler.startPreciseCoverage', START, this.logic).catch(() => null)
+    }
+    this.win = new Map()
+  }
+
+  async closeWindow() {
+    const win = this.win
+    if (!this.logic) { this.win = null; return [] }
+    const sid = this.logic
+    await this.snapshot().catch(() => null)
+    this.win = null
+    // 以 raw 为底（含脚本源码与一次都没执行过的脚本），函数区间换成窗口内的增量；窗口里没执行的整段为 0
+    return this.raw.filter((e) => inlineMap(e.sourceMapURL)).map((e) => ({ ...e, functions: win.get(e.sessionId + '|' + e.scriptId) || [] }))
   }
 
   async collect({ srcRoot, mpRoot, artifactsDir, mapFileFor }) {

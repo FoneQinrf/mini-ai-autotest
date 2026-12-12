@@ -13,6 +13,10 @@
 - 场景文件（`wxmp_run_scenario`）：按 given / when / then 组织多条用例；步骤可重跑并隔离，统计通过率与 `setData` 次数、数据量。
 - 行为测试（`wxmp_plan_behavior` → 审核 → `wxmp_run_behavior`）：扫描工程里的单元测试并转换成页面上的行为用例，生成实施方案，用户审核后再执行。
 - 设计图还原度（`wxmp_compare_design`）：把 Pencil 设计稿的图层与页面元素逐个比对位置、尺寸、文本和字体，给出评分。
+- 单页测试（`wxmp_test_page`）：只测一个页面，带接口 mock，给出该页面的 JS 行覆盖率。
+- 性能检查（`wxmp_check_perf`）：`setData` 次数与数据量、路由与首屏耗时，与基线或阈值比较。
+- 页面遍历（`wxmp_explore_pages`）：自动点击页面上的可点击元素，把不报错的路径生成为场景文件。
+- 表单 fuzz（`wxmp_fuzz_form`）：向表单输入超长文本、特殊字符、空值等，检查是否抛异常。
 - `wx.request` 等 `wx` API 的接口 mock。
 - 逐页冒烟巡检（含分包），统计页面 / 元素访问覆盖率。
 - 异常回源码行（产物带 sourcemap 时）。
@@ -115,6 +119,10 @@ node server.js
 | `wxmp_generate_report` | 单文件 HTML + JUnit |
 | `wxmp_reset_session` | 还原 mock、回首页 |
 | `wxmp_capture_screenshot` | 截图；`fullPage:true` 整页长图（纯页面内容，无状态栏/导航栏；页面级滚动，scroll-view 不在内） |
+| `wxmp_test_page` | 单页测试：接口 mock + 重新打开页面 + 该页面的 JS 行覆盖率 |
+| `wxmp_check_perf` | 性能检查：`setData` 次数 / 数据量、路由与首屏耗时，对比基线或阈值 |
+| `wxmp_explore_pages` | 自动点击遍历页面，把不报错的路径生成为场景文件 |
+| `wxmp_fuzz_form` | 表单 fuzz：超长文本、特殊字符、空值等输入后提交，检查是否抛异常 |
 | `wxmp_close_project` | 关闭项目 |
 
 步骤 DSL 与各工具参数见 [tools.md](../../skills/wechat-miniprogram-autotest/reference/tools.md)。

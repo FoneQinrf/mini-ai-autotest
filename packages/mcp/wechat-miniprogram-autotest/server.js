@@ -19,9 +19,11 @@ const { NetworkEmulator } = require('./lib/network')
 const { loadScenario, compile } = require('./lib/scenario')
 const behavior = require('./lib/behavior')
 const design = require('./lib/design')
+const kit = require('./lib/pagekit')
+const { toCoverage, summarize } = require('./lib/jscov')
 
 const SERVER_NAME = 'wechat-miniprogram-autotest-mcp-server'
-const SERVER_VERSION = '0.6.0'
+const SERVER_VERSION = '0.7.0'
 const CLI = process.env.WECHAT_DEVTOOLS_CLI || '/Applications/wechatwebdevtools.app/Contents/MacOS/cli'
 const DEFAULT_PORT = 9420
 const DEFAULT_DEBUG_PORT = 9222 // 开发者工具远程调试端口（JS 覆盖率用）
@@ -499,6 +501,36 @@ const mdDesign = (r) => {
   return lines.join('\n')
 }
 const shrinkDesign = (r) => (r.rows ? { ...r, rows: r.rows.slice(0, 30).map((x) => ({ layer: x.layer, dx: x.dx, dy: x.dy, ok: x.ok, text: x.text && x.text.ok ? undefined : x.text })), unmatched: r.unmatched.slice(0, 30) } : r)
+
+// ---------- 单页测试 / 性能检查 / 页面遍历 / 表单 fuzz ----------
+const MOCK_ITEM = z.object({
+  method: STR.optional().describe('wx API 方法名，不带 wx. 前缀，默认 request'),
+  url: STR.optional().describe('请求地址包含该子串时才生效（仅对带 url 参数的 API 有意义）。不匹配的请求会被拒绝'),
+  result: z.unknown().optional().describe('固定返回值，如 {statusCode: 200, data: {...}}'),
+  reject: z.unknown().optional().describe('让 API 失败的返回值，如 {errMsg: "request:fail"}'),
+  function: STR.optional().describe('返回值的函数字符串 (opt) => {...}，opt 是调用参数（任意代码执行，只对可信代码使用）'),
+  delay: N.optional().describe('返回前的延迟毫秒，默认 0；只对 result 生效')
+}).refine((m) => [m.result, m.reject, m.function].filter((v) => v !== undefined).length === 1, { message: 'result / reject / function 必须且只能提供一个' })
+const MOCKS = z.array(MOCK_ITEM).max(20).optional().describe('接口 mock：执行前生效，结束后恢复（只恢复本工具设置的）')
+// 统一用 reLaunch：要的是「重新打开」。switchTab 切到当前所在的 tab 页不会重新打开，测到的是旧状态
+const navStep = (page) => ({ action: 'navigate', method: 'reLaunch', url: '/' + page })
+
+// 打开该页期间新增的覆盖行，按源码文件归属到页面目录；共享代码单独计数、不归到页面
+async function pageJsCoverage(entries, page) {
+  const cov = await toCoverage(entries, async (e) => e.source, { srcRoot: S.srcRoot, mpRoot: S.mpRoot, mapFileFor: (f) => S.mapper.mapFileFor(f) })
+  const s = summarize(cov.final, cov.lineMap, S.srcRoot, S.mpRoot)
+  const mine = (f) => { const rel = f.file.replace(/^src\//, ''); return rel === page || rel.startsWith(page + '.') || rel.startsWith(page + '/') }
+  const files = s.files.filter((f) => mine(f))
+  const shared = s.files.filter((f) => !mine(f))
+  const sum = (list, k) => ({ covered: list.reduce((n, f) => n + f[k].covered, 0), total: list.reduce((n, f) => n + f[k].total, 0) })
+  const totals = Object.fromEntries(['lines', 'branches', 'functions'].map((k) => { const t = sum(files, k); return [k, { ...t, pct: t.total ? Math.round((100 * t.covered) / t.total) : 100 }] }))
+  return {
+    files: files.map((f) => ({ file: f.file, lines: f.lines, branches: f.branches, functions: f.functions, uncoveredLines: f.uncoveredLines })),
+    totals,
+    shared: { files: shared.length, linesCovered: shared.reduce((n, f) => n + f.lines.covered, 0) },
+    note: '只统计打开该页面（含 steps）期间新执行的代码；页面目录下的源文件计入覆盖率，共享代码（utils、store 等）无法归属到单个页面，只给出文件数与覆盖行数；代码在本会话里执行过时，分支数可能偏少'
+  }
+}
 
 async function runCase({ title, steps, input, stopOnFail, timeoutMs, rerun, isolation }, extra) {
   ensure()
@@ -1014,6 +1046,273 @@ const TOOLS = [
     markdown: (r) => r.segments
       ? `整页长截图已保存：${r.file}（${r.width}×${r.height}，${r.segments} 段拼接，页面总高 ${r.scrollHeight}px）`
       : `截图已保存：${r.file}（产物目录下）`,
+  },
+  {
+    name: 'wxmp_test_page',
+    title: '单页测试（mock + 页面 JS 行覆盖率）',
+    description: '只测一个页面：先设置接口 mock，打开该页面，执行给定的步骤，最后给出该页面的 JS 行覆盖率（只统计打开该页期间新执行的代码，按页面目录下的源文件归属；共享代码不归到页面）。mock 在执行前生效、结束后恢复（只恢复本工具设置的，会话里原有的 mock 保留）。页面 JS 行覆盖率需要 wxmp_attach_project 传 coverage: true，否则结果里 jsCoverage 为空并说明原因。步骤写法与 wxmp_run_steps 相同。',
+    annotations: RW(),
+    input: {
+      page: z.string().min(1).describe('页面路径，可带 query，如 "pages/list/index" 或 "pages/detail/index?id=42"'),
+      mocks: MOCKS,
+      steps: z.array(z.looseObject({ action: z.string().min(1) })).max(MAX_STEPS).optional().describe('打开页面后执行的步骤（写法与 wxmp_run_steps 相同），可省略'),
+      restoreMocks: B.optional().describe('结束后恢复本工具设置的 mock，默认 true'),
+      timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('总超时（毫秒），默认 300000'),
+      format: FORMAT
+    },
+    output: {
+      ...RunOut, page: STR, mocked: z.array(STR), mockCalls: z.record(STR, N),
+      jsCoverage: z.unknown().nullable(), coverageError: STR.optional(), ...TAIL
+    },
+    handler: async (a, extra) => {
+      ensure()
+      const { page } = kit.pageUrl(a.page)
+      if (!S.pages.includes(page)) throw new Error(`页面 ${page} 不在 app.json 的页面清单里。可用页面：${S.pages.join('、')}`)
+      const mocks = a.mocks || []
+      const pre = new Set([...S.auto.mocks.keys()])
+      const before = await S.auto.mockCalls().catch(() => [])
+      const steps = [...kit.mockSteps(mocks), navStep(page), ...(a.steps || [])]
+      if (S.jsCoverage) await S.jsCoverage.openWindow()
+      let r
+      try { r = await runCase({ title: `单页测试 ${page}`, steps, input: steps, stopOnFail: false, timeoutMs: a.timeoutMs ?? 300000 }, extra) } finally {
+        if (a.restoreMocks !== false) for (const m of new Set(mocks.map((m) => m.method || 'request'))) if (!pre.has(m)) await S.auto.restore(m).catch(() => null)
+      }
+      let jsCoverage = null, coverageError
+      if (S.jsCoverage) {
+        try { jsCoverage = await pageJsCoverage(await S.jsCoverage.closeWindow(), page) } catch (e) { coverageError = e.message }
+      } else coverageError = '未开启 JS 精确覆盖率：wxmp_attach_project 传 coverage: true 后再调用（需要开发者工具以 --remote-debugging-port 启动）'
+      const after = await S.auto.mockCalls().catch(() => [])
+      const mockCalls = {}
+      for (const m of new Set(mocks.map((m) => m.method || 'request'))) mockCalls[m] = after.filter((c) => c.method === m).length - before.filter((c) => c.method === m).length
+      return { ...r, page, mocked: [...new Set(mocks.map((m) => m.method || 'request'))], mockCalls, jsCoverage, coverageError }
+    },
+    markdown: (r) => {
+      const lines = [mdRun(r), '', `**页面 JS 行覆盖率（${r.page}，只算打开该页期间新执行的代码）**`]
+      const js = r.jsCoverage
+      if (!js) lines.push(`- ⚠ ${r.coverageError}`)
+      else if (!js.files.length) lines.push(`- 没有找到页面目录对应的源文件（页面路径 ${r.page}）`)
+      else {
+        lines.push(`- 行 ${js.totals.lines.covered}/${js.totals.lines.total}（${js.totals.lines.pct}%） · 分支 ${js.totals.branches.covered}/${js.totals.branches.total}（${js.totals.branches.pct}%） · 函数 ${js.totals.functions.covered}/${js.totals.functions.total}（${js.totals.functions.pct}%）`, '', '| 文件 | 行 | 分支 | 函数 | 未覆盖行 |', '|---|---|---|---|---|')
+        for (const f of js.files.slice(0, 20)) lines.push(`| ${f.file} | ${f.lines.covered}/${f.lines.total}（${f.lines.pct}%） | ${f.branches.covered}/${f.branches.total}（${f.branches.pct}%） | ${f.functions.covered}/${f.functions.total}（${f.functions.pct}%） | ${f.uncoveredLines || '-'} |`)
+        lines.push('', `- 同期执行的共享代码：${js.shared.files} 个文件，覆盖 ${js.shared.linesCovered} 行（不归到本页面）`)
+      }
+      if (r.mocked.length) lines.push('', `mock 调用次数：${r.mocked.map((m) => `${m} ${r.mockCalls[m] || 0}`).join('、')}`)
+      return lines.join('\n')
+    },
+    shrink: (r) => ({ ...shrinkRun(r), jsCoverage: r.jsCoverage ? { ...r.jsCoverage, files: r.jsCoverage.files.slice(0, 10).map((f) => ({ file: f.file, lines: f.lines.pct + '%', uncoveredLines: f.uncoveredLines })) } : null }),
+  },
+  {
+    name: 'wxmp_check_perf',
+    title: '性能检查（与基线比较）',
+    description: '打开同一个页面若干次，统计 setData 调用次数、数据量、单次最大数据量，以及页面路由耗时、首次渲染耗时、首屏时间（来自 wx.getPerformance），取中位数与基线比较；超过阈值时 ok 为 false 并列出超标指标。阈值优先取 thresholds 里的绝对值，否则为基线上浮 tolerance%。首次使用传 updateBaseline: true 生成基线。数值来自开发者工具模拟器（桌面环境），不能代表真机；启动耗时在模拟器里取不到，不在统计范围内。',
+    annotations: RW(),
+    input: {
+      page: STR.optional().describe('页面路径，可带 query；默认入口页'),
+      repeats: z.number().int().min(1).max(10).optional().describe('重复打开次数，取中位数，默认 3'),
+      baseline: STR.optional().describe('基线文件路径（JSON），默认 <产物目录>/perf-baseline.json'),
+      updateBaseline: B.optional().describe('用本次结果更新基线（该页面在基线文件里的记录被替换），默认 false'),
+      tolerance: N.optional().describe('允许比基线高出百分比，默认 20'),
+      thresholds: z.object({
+        setDataCalls: N.optional(), setDataBytes: N.optional(), setDataMaxBytes: N.optional(),
+        routeMs: N.optional(), firstRenderMs: N.optional(), firstScreenMs: N.optional()
+      }).optional().describe('绝对阈值（上限）：setDataCalls 次、setDataBytes / setDataMaxBytes 字节、routeMs / firstRenderMs / firstScreenMs 毫秒；优先于基线'),
+      format: FORMAT
+    },
+    output: {
+      ok: B, page: STR, repeats: N, metrics: z.array(z.object({ key: STR, name: STR, unit: STR, values: z.array(N.nullable()), median: N.nullable(), baseline: N.nullable(), limit: N.nullable(), status: z.enum(['PASS', 'FAIL', 'no-baseline', 'n/a']) })),
+      failed: z.array(STR), baselineFile: STR, baselineUpdated: B, pageError: STR.optional(), note: STR, ...TAIL
+    },
+    handler: async (a, extra) => {
+      ensure()
+      const { page } = kit.pageUrl(a.page || S.entry)
+      if (!S.pages.includes(page)) throw new Error(`页面 ${page} 不在 app.json 的页面清单里。可用页面：${S.pages.join('、')}`)
+      const runs = []
+      let pageError
+      for (let n = 0; n < (a.repeats ?? 3); n++) {
+        const stat = {}
+        const list = await runSteps(S.auto, ctxOf(), [navStep(page)], { stat })
+        if (list[0].status !== 'PASS') { pageError = `页面 ${page} 打开失败：${list[0].message}`; break }
+        runs.push({ setData: stat.setData, perf: await S.auto.callFunction(kit.PERF_FN, [page]).catch(() => null) })
+      }
+      if (!runs.length) throw new Error(pageError)
+      const baselineFile = a.baseline ? path.resolve(a.baseline) : path.join(ARTIFACTS_DIR, 'perf-baseline.json')
+      const base = kit.readBaseline(baselineFile)
+      const prev = base && base.pages && base.pages[page]
+      const metrics = kit.judge(runs, prev || null, a.thresholds, a.tolerance ?? 20)
+      const failed = metrics.filter((m) => m.status === 'FAIL').map((m) => m.name)
+      let baselineUpdated = false
+      if (a.updateBaseline) {
+        const values = Object.fromEntries(metrics.filter((m) => m.median !== null).map((m) => [m.key, m.median]))
+        kit.writeBaseline(baselineFile, page, values)
+        baselineUpdated = true
+        // 刚写入的就是基线：表里按新基线显示，而不是「没有基线」
+        for (const m of metrics) { m.baseline = values[m.key] ?? null; if (m.status === 'no-baseline') m.status = 'PASS' }
+      }
+      const note = [
+        pageError,
+        !prev && !baselineUpdated && metrics.some((m) => m.status === 'no-baseline') ? `没有找到页面 ${page} 的基线：需要比较时先传 updateBaseline: true 生成基线` : '',
+        metrics.some((m) => m.status === 'n/a') ? 'n/a 表示模拟器里没有取到这项数值（基础库不支持 wx.getPerformance 或页面没有对应条目）' : ''
+      ].filter(Boolean).join('；')
+      return { ok: !failed.length, page, repeats: runs.length, metrics, failed, baselineFile, baselineUpdated, pageError, note }
+    },
+    markdown: (r) => {
+      const fmt = (m, v) => (v === null ? '-' : m.unit === 'bytes' ? fmtBytes(v) : v + m.unit)
+      const lines = [`**性能检查 ${r.page}** — 重复 ${r.repeats} 次，取中位数 — ${r.ok ? '通过' : '超标：' + r.failed.join('、')}`, '', '| 指标 | 各次 | 中位数 | 基线 | 阈值 | 结果 |', '|---|---|---|---|---|---|']
+      for (const m of r.metrics) lines.push(`| ${m.name} | ${m.values.map((v) => fmt(m, v)).join(' / ')} | ${fmt(m, m.median)} | ${fmt(m, m.baseline)} | ${fmt(m, m.limit)} | ${m.status === 'PASS' ? '通过' : m.status === 'FAIL' ? '超标' : m.status} |`)
+      lines.push('', `- 基线文件：${r.baselineFile}${r.baselineUpdated ? '（已更新）' : ''}`)
+      if (r.note) lines.push('', `> ${r.note}`)
+      return lines.join('\n')
+    }
+  },
+  {
+    name: 'wxmp_explore_pages',
+    title: '遍历页面生成场景',
+    description: '自动点遍页面上的可点击元素：从指定页面出发，逐个点击元素，点击后发生跳转的再继续点下一层（最多 maxDepth 层）。每条路径都从重新打开页面开始执行，把没有报错的路径写成场景文件（给 wxmp_run_scenario 执行，断言为停留在目标页面）；报错的路径单独列出。有外部副作用的操作（支付、删除、退出登录等）默认跳过。遍历会真实点击页面元素并可能改动本地缓存；依赖接口的页面请先 mock，否则会因 request:fail 被记为报错。',
+    annotations: RW(),
+    input: {
+      pages: z.array(STR).optional().describe('出发页面（默认 app.json 里的全部页面）'),
+      maxDepth: z.number().int().min(1).max(5).optional().describe('最多点几层，默认 2'),
+      maxPaths: z.number().int().min(1).max(500).optional().describe('最多执行多少条路径，默认 80；超出部分不再遍历（结果里 truncated 为 true）'),
+      tags: z.array(STR).optional().describe('要点击的标签，默认 button / navigator / image / switch / picker'),
+      skip: STR.optional().describe('正则：选择器或文本命中的元素不点，替换默认规则'),
+      file: STR.optional().describe('场景文件输出路径（JSON），默认 <产物目录>/scenarios/explore-<时间戳>.json'),
+      timeoutMs: z.number().int().min(1000).max(3600000).optional().describe('遍历的总时限（毫秒），默认 900000'),
+      format: FORMAT
+    },
+    output: {
+      ok: B, file: STR, pages: z.array(STR), settings: z.unknown(), summary: z.object({ paths: N, cases: N, failed: N, pageErrors: N, skipped: N }),
+      cases: z.array(z.object({ title: STR, page: STR })), failures: z.array(z.object({ path: STR, reason: STR, file: STR.optional(), line: N.optional() })),
+      pageErrors: z.array(z.object({ page: STR, reason: STR })), skipped: z.array(STR), ...TAIL
+    },
+    handler: async (a, extra) => {
+      ensure()
+      const pages = a.pages ? S.pages.filter((p) => a.pages.includes(p)) : S.pages
+      if (!pages.length) throw new Error('pages 没有匹配到页面。可用页面见 wxmp_attach_project 返回的 pages')
+      const maxDepth = a.maxDepth ?? 2, maxPaths = a.maxPaths ?? 80
+      const skip = new RegExp(a.skip || kit.DEFAULT_SKIP)
+      const tags = a.tags || kit.DEFAULT_TAGS
+      const deadline = Date.now() + (a.timeoutMs ?? 900000)
+      const file = a.file ? path.resolve(a.file) : path.join(ARTIFACTS_DIR, 'scenarios', 'explore-' + stamp() + '.json')
+      const cases = [], failures = [], pageErrors = [], skipped = []
+      // 广度优先：先把所有页面的单次点击跑完，再跑第二层
+      const queue = pages.map((p) => ({ page: p, taps: [], depth: 0 }))
+      let ran = 0, truncated = false
+      while (queue.length) {
+        if (ran >= maxPaths || Date.now() > deadline || (extra && extra.signal && extra.signal.aborted)) { truncated = true; break }
+        const node = queue.shift()
+        const steps = [navStep(node.page), ...node.taps]
+        const list = await runSteps(S.auto, ctxOf(), steps, {})
+        ran++
+        const bad = list.find((s) => s.status !== 'PASS')
+        const last = list[list.length - 1]
+        const label = node.page + (node.taps.length ? ' › ' + node.taps.map(kit.stepLabel).join(' › ') : '')
+        const exc = bad && (bad.exceptions || []).find((e) => !e.expected)
+        const src = (e) => (e && e.source ? { file: e.source.file, line: e.source.line } : undefined)
+        if (node.taps.length) {
+          if (bad) failures.push({ path: label, reason: bad.message, ...(src(exc) || {}) })
+          else cases.push({ title: `【遍历】${label}`, page: kit.detailOf(last).page || node.page, when: steps, then: [{ action: 'assertPage', path: kit.detailOf(last).page || node.page }] })
+        } else if (bad) pageErrors.push({ page: node.page, reason: bad.message })
+        // 展开下一层：这一步没报错，且当前是「刚进入的新页面」（出发页，或点击后发生了跳转；原地不动的点击，页面元素与上一层相同）
+        if (bad || node.depth >= maxDepth || !(node.depth === 0 || kit.detailOf(last).navigated)) continue
+        const info = await S.auto.inspect()
+        const els = info.elements.filter((e) => tags.includes(e.tag) && e.selector)
+        const seen = new Set()
+        for (const el of els) {
+          const t = kit.locateStep('tap', els, el)
+          const k = JSON.stringify(t)
+          if (seen.has(k)) continue
+          seen.add(k)
+          if (skip.test(el.selector + ' ' + (el.text || ''))) { skipped.push(node.page + ' ' + kit.stepLabel(t) + (el.text ? `(${el.text})` : '')); continue }
+          queue.push({ page: node.page, taps: [...node.taps, t], depth: node.depth + 1 })
+        }
+      }
+      if (extra && extra.signal && extra.signal.aborted) truncated = true
+      await absorbLogs().catch(() => null)
+      const scenario = { name: '自动遍历', given: [], cases: cases.map(({ title, when, then }) => ({ title, when, then })) }
+      if (cases.length) {
+        const c = compile(scenario)
+        if (c.errors) throw new Error('生成的场景文件没有通过校验（工具内部问题，请反馈给维护者）：\n' + c.errors.join('\n'))
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, JSON.stringify(scenario, null, 2))
+      }
+      const summary = { paths: ran, cases: cases.length, failed: failures.length, pageErrors: pageErrors.length, skipped: skipped.length }
+      return {
+        ok: !failures.length && !pageErrors.length, file, pages, settings: { maxDepth, maxPaths, tags, skip: skip.source }, summary, cases: [...cases], failures, pageErrors, skipped, truncated,
+        coverage: coverage(ctxOf()),
+        note: [cases.length ? '场景文件已生成：可用 wxmp_run_scenario {file} 执行，用例只有操作与「停留在目标页面」的断言，业务断言需要手工补充。' : '没有生成场景文件：所有路径都报错或被跳过。', truncated ? '达到 maxPaths 或时限，遍历提前结束，还有元素没有点到。' : '', '遍历后小程序停在最后一条路径的页面上；需要干净状态用 wxmp_reset_session。'].filter(Boolean).join(' ')
+      }
+    },
+    markdown: (r) => {
+      const s = r.summary
+      const lines = [`**页面遍历** ${r.pages.join('、')} — 执行 ${s.paths} 条路径 · 可用 ${s.cases} 条 · 报错 ${s.failed} 条 · 页面打不开 ${s.pageErrors} 个 · 跳过 ${s.skipped} 个元素${r.truncated ? ' · 提前结束' : ''}`, '', `- 场景文件：${r.file}`]
+      if (r.pageErrors.length) { lines.push('', '**打开就报错的页面（没有遍历）**'); for (const p of r.pageErrors) lines.push(`- ${p.page}：${cell(p.reason, 160)}`) }
+      if (r.failures.length) { lines.push('', '**报错的路径（没有写入场景）**'); for (const f of r.failures.slice(0, 30)) lines.push(`- ${f.path}：${cell(f.reason, 140)}${f.file ? ` @ ${f.file}:${f.line}` : ''}`) }
+      if (r.cases.length) { lines.push('', '**写入场景的路径**'); for (const c of r.cases.slice(0, 40)) lines.push(`- ${c.title.replace(/^【遍历】/, '')} → ${c.page}`) }
+      if (r.skipped.length) lines.push('', `跳过的元素：${r.skipped.slice(0, 20).join('、')}${r.skipped.length > 20 ? ` 等 ${r.skipped.length} 个` : ''}`)
+      lines.push('', `> ${r.note}`)
+      return lines.join('\n')
+    },
+    shrink: (r) => ({ ...r, cases: r.cases.slice(0, 30), failures: r.failures.slice(0, 20), pageErrors: r.pageErrors.slice(0, 10), skipped: r.skipped.slice(0, 10) }),
+  },
+  {
+    name: 'wxmp_fuzz_form',
+    title: '表单输入 fuzz',
+    description: '表单健壮性测试：在表单页的每个输入框里依次输入边界与异常值（超长文本、特殊字符、空值、纯空白、数值与日期边界、SQL 与路径、不可见字符、emoji），每次输入后可点击提交按钮，检查页面是否抛异常。每种输入执行一遍，结果按「输入框 × 输入值」给出 PASS/FAIL 与异常位置。只覆盖 input / textarea；选择器、开关等只能给定固定值。通过只说明没有报异常，输入是否被正确处理仍需断言。',
+    annotations: RW(),
+    input: {
+      page: z.string().min(1).describe('表单页路径，可带 query'),
+      fields: z.array(STR).optional().describe('输入框选择器；默认自动找出页面上的 input / textarea'),
+      submit: z.union([STR, z.literal(false)]).optional().describe('提交按钮选择器；默认自动找文本为「提交 / 保存」的按钮，传 false 不点提交'),
+      payloads: z.array(STR).max(30).optional().describe('自定义输入值列表，替换默认的 10 种'),
+      timeoutMs: z.number().int().min(1000).max(1800000).optional().describe('每种输入的总超时（毫秒），默认 300000'),
+      format: FORMAT
+    },
+    output: {
+      ok: B, page: STR, fields: z.array(STR), submit: STR.nullable(), summary: z.object({ payloads: N, cases: N, passed: N, failed: N }), results: z.array(z.object({ payload: STR, field: STR, status: z.enum(['PASS', 'FAIL', 'ERROR']), message: STR.optional(), file: STR.optional(), line: N.optional() })), note: STR, ...TAIL
+    },
+    handler: async (a, extra) => {
+      ensure()
+      const { page } = kit.pageUrl(a.page)
+      if (!S.pages.includes(page)) throw new Error(`页面 ${page} 不在 app.json 的页面清单里。可用页面：${S.pages.join('、')}`)
+      await runSteps(S.auto, ctxOf(), [navStep(page)], {})
+      const info = await S.auto.inspect()
+      const els = info.elements
+      const inputs = a.fields ? a.fields.map((s) => ({ selector: s, text: '', tag: 'input' })) : els.filter((e) => /^(input|textarea)$/.test(e.tag) && e.selector)
+      if (!inputs.length) throw new Error(`页面 ${page} 上没有找到输入框（input / textarea）。可用 wxmp_inspect_page 查看元素后用 fields 指定`)
+      const inputsAll = els.filter((e) => /^(input|textarea)$/.test(e.tag) && e.selector)
+      const fieldSteps = inputs.map((f) => kit.locateStep('input', a.fields ? inputs : inputsAll, f))
+      const submit = a.submit === false ? null : a.submit ? { action: 'tap', selector: a.submit } : kit.pickSubmit(els)
+      const payloads = a.payloads ? a.payloads.map((v, i) => ({ name: `自定义输入 ${i + 1}`, value: v })) : kit.DEFAULT_PAYLOADS
+      const results = []
+      for (const p of payloads) {
+        const steps = [navStep(page), ...fieldSteps.map((f) => ({ ...f, value: p.value })), ...(submit ? [submit] : [])]
+        const r = await runCase({ title: `【fuzz】${p.name}`, steps, input: steps, stopOnFail: false, timeoutMs: a.timeoutMs ?? 300000 }, extra)
+        const rows = [[{ field: '(打开页面)' }, r.steps[0]], ...fieldSteps.map((f, i) => [{ field: kit.stepLabel(f) }, r.steps[1 + i]])]
+        if (submit) rows.push([{ field: '(点击提交)' }, r.steps[r.steps.length - 1]])
+        for (const [{ field }, s] of rows) {
+          const exc = (s.exceptions || []).find((e) => !e.expected)
+          results.push({ payload: p.name, field, status: s.status, message: s.message || undefined, ...(exc && exc.source ? { file: exc.source.file, line: exc.source.line } : {}) })
+        }
+      }
+      const bad = results.filter((x) => x.status !== 'PASS')
+      return {
+        ok: !bad.length, page, fields: fieldSteps.map(kit.stepLabel), submit: submit ? kit.stepLabel(submit) : null,
+        summary: { payloads: payloads.length, cases: payloads.length, passed: payloads.length - new Set(bad.map((b) => b.payload)).size, failed: new Set(bad.map((b) => b.payload)).size }, results,
+        note: ['只检查是否抛异常与步骤能否执行；输入是否被正确处理（校验提示、保存结果）需要另外写断言。', '空值用例依赖 input 步骤的 value 为空字符串。'].join(' ')
+      }
+    },
+    markdown: (r) => {
+      const badRows = r.results.filter((x) => x.status !== 'PASS')
+      const verdict = r.ok ? '全部通过，没有抛异常' : '发现 ' + badRows.length + ' 项异常'
+      const submitNote = r.submit || '未点击（页面上没有找到提交按钮，或 submit: false）'
+      const lines = ['**表单 fuzz ' + r.page + '** — 输入框 ' + r.fields.length + ' 个 × 输入值 ' + r.summary.payloads + ' 种 — ' + verdict, '',
+        '- 输入框：' + r.fields.join('、'), '- 提交按钮：' + submitNote, '', '| 输入值 | 位置 | 结果 | 说明 |', '|---|---|---|---|']
+      for (const x of badRows.slice(0, 40)) lines.push(`| ${x.payload} | ${x.field} | ${x.status} | ${cell([x.message, x.file ? `@ ${x.file}:${x.line}` : ''].filter(Boolean).join(' '), 200)} |`)
+      if (badRows.length > 40) lines.push(`| …另有 ${badRows.length - 40} 项 | | | |`)
+      lines.push('', `> ${r.note}`)
+      return lines.join('\n')
+    },
+    shrink: (r) => ({ ...r, results: r.results.filter((x) => x.status !== 'PASS').slice(0, 30) }),
   },
   {
     name: 'wxmp_close_project',
